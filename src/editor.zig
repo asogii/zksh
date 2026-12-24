@@ -4,9 +4,11 @@ const utf8 = @import("utf8.zig");
 const exec = @import("exec.zig");
 
 const MAX_HISTORY_ENTRIES = 500;
+const MAX_PASTE_BYTES = 256 * 1024;
 
 pub const ReadResult = union(enum) {
     line: []u8,
+    interrupted,
     eof,
 };
 
@@ -14,6 +16,11 @@ pub const Viewport = struct {
     start: usize,
     end: usize,
     cursor: usize,
+};
+
+const EscapeOutcome = enum {
+    normal,
+    paste_start,
 };
 
 pub const History = struct {
@@ -64,7 +71,9 @@ pub const History = struct {
             gpa.free(copy);
             return;
         };
-        self.dirty = true;
+        if (std.mem.indexOfScalar(u8, trimmed, '\n') == null) {
+            self.dirty = true;
+        }
         self.trimToLimit(gpa);
     }
 
@@ -76,9 +85,11 @@ pub const History = struct {
         defer buf.deinit(gpa);
 
         for (self.entries.items) |e| {
+            if (std.mem.indexOfScalar(u8, e, '\n') != null) continue;
             buf.appendSlice(gpa, e) catch return;
             buf.append(gpa, '\n') catch return;
         }
+        if (buf.items.len == 0) return;
 
         const path_z = gpa.dupeSentinel(u8, path, 0) catch return;
         defer gpa.free(path_z);
@@ -103,6 +114,7 @@ pub fn readline(
     prompt_styled: []const u8,
     prompt_cells: usize,
     initial_text: ?[]const u8,
+    is_continuation: bool,
 ) !ReadResult {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -133,17 +145,14 @@ pub fn readline(
             },
             0x03 => { // Ctrl+C
                 sys.writeAll(sys.STDOUT, "^C\r\n");
-                buf.clearRetainingCapacity();
-                cursor = 0;
-                hist_idx = history.entries.items.len;
-                prev_drawn = 0;
-                redraw(gpa, state.is_koreader, prompt_styled, prompt_cells, buf.items, cursor, &prev_drawn);
+                buf.deinit(gpa);
+                return .interrupted;
             },
             0x04 => { // Ctrl+D
                 if (buf.items.len == 0) {
                     sys.writeAll(sys.STDOUT, "\r\n");
                     buf.deinit(gpa);
-                    return .eof;
+                    return if (is_continuation) .interrupted else .eof;
                 }
                 if (cursor < buf.items.len) {
                     const next = utf8.nextBoundary(buf.items, cursor);
@@ -179,8 +188,8 @@ pub fn readline(
             0x17 => { // Ctrl+W (delete previous word)
                 if (cursor > 0) {
                     var start = cursor;
-                    while (start > 0 and (buf.items[start - 1] == ' ' or buf.items[start - 1] == '\t')) : (start -= 1) {}
-                    while (start > 0 and buf.items[start - 1] != ' ' and buf.items[start - 1] != '\t') : (start = utf8.prevBoundary(buf.items, start)) {}
+                    while (start > 0 and isWordSep(buf.items[start - 1])) : (start -= 1) {}
+                    while (start > 0 and !isWordSep(buf.items[start - 1])) : (start = utf8.prevBoundary(buf.items, start)) {}
                     buf.replaceRange(gpa, start, cursor - start, &.{}) catch {};
                     cursor = start;
                     redraw(gpa, state.is_koreader, prompt_styled, prompt_cells, buf.items, cursor, &prev_drawn);
@@ -205,8 +214,15 @@ pub fn readline(
                 handleTab(gpa, io, state, &buf, &cursor, &prev_drawn);
                 redraw(gpa, state.is_koreader, prompt_styled, prompt_cells, buf.items, cursor, &prev_drawn);
             },
-            0x1B => { // Escape sequence (CSI / SS3)
-                handleEscape(gpa, history, &buf, &cursor, &hist_idx);
+            0x1B => { // Escape sequence (CSI / SS3 / Bracketed Paste)
+                const outcome = handleEscape(gpa, history, &buf, &cursor, &hist_idx);
+                if (outcome == .paste_start) {
+                    if (!readBracketedPaste(gpa, &buf, &cursor)) {
+                        sys.writeAll(sys.STDOUT, "\r\n");
+                        buf.deinit(gpa);
+                        return .eof;
+                    }
+                }
                 redraw(gpa, state.is_koreader, prompt_styled, prompt_cells, buf.items, cursor, &prev_drawn);
             },
             else => {
@@ -234,16 +250,71 @@ pub fn readline(
     }
 }
 
+fn isWordSep(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\n';
+}
+
+fn readBracketedPaste(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), cursor: *usize) bool {
+    const end_seq = "[201~";
+    var pasted: std.ArrayList(u8) = .empty;
+    defer pasted.deinit(gpa);
+
+    var prev_cr = false;
+
+    while (true) {
+        const b = sys.readByte(sys.STDIN) orelse return false;
+        if (b == 0x1b) {
+            prev_cr = false;
+            var matched: usize = 0;
+            while (matched < end_seq.len) {
+                const nb = sys.readByte(sys.STDIN) orelse return false;
+                if (nb == end_seq[matched]) {
+                    matched += 1;
+                } else if (nb == 0x1b) {
+                    matched = 0;
+                } else {
+                    break;
+                }
+            }
+            if (matched == end_seq.len) break;
+            continue;
+        }
+
+        if (buf.items.len + pasted.items.len >= MAX_PASTE_BYTES) continue;
+
+        if (b == '\r') {
+            pasted.append(gpa, '\n') catch {};
+            prev_cr = true;
+        } else if (b == '\n') {
+            if (!prev_cr) {
+                pasted.append(gpa, '\n') catch {};
+            }
+            prev_cr = false;
+        } else if (b == '\t' or (b >= 0x20 and b != 0x7F)) {
+            prev_cr = false;
+            pasted.append(gpa, b) catch {};
+        } else {
+            prev_cr = false;
+        }
+    }
+
+    if (pasted.items.len > 0) {
+        buf.insertSlice(gpa, cursor.*, pasted.items) catch return true;
+        cursor.* += pasted.items.len;
+    }
+    return true;
+}
+
 fn handleEscape(
     gpa: std.mem.Allocator,
     history: *const History,
     buf: *std.ArrayList(u8),
     cursor: *usize,
     hist_idx: *usize,
-) void {
-    const b1 = sys.readByte(sys.STDIN) orelse return;
+) EscapeOutcome {
+    const b1 = sys.readByte(sys.STDIN) orelse return .normal;
     if (b1 == '[') {
-        const b2 = sys.readByte(sys.STDIN) orelse return;
+        const b2 = sys.readByte(sys.STDIN) orelse return .normal;
         switch (b2) {
             'A' => { // Up
                 if (hist_idx.* > 0) {
@@ -273,38 +344,47 @@ fn handleEscape(
             },
             'H' => cursor.* = 0,
             'F' => cursor.* = buf.items.len,
-            '1'...'8' => {
-                var param = b2;
+            '0'...'9' => {
+                var param: u32 = b2 - '0';
+                var has_semi = false;
                 while (true) {
-                    const ch = sys.readByte(sys.STDIN) orelse return;
-                    if (ch == '~') {
+                    const ch = sys.readByte(sys.STDIN) orelse return .normal;
+                    if (ch >= '0' and ch <= '9') {
+                        if (!has_semi) param = param *| 10 + (ch - '0');
+                        continue;
+                    }
+                    if (ch == ';') {
+                        has_semi = true;
+                        continue;
+                    }
+                    if (ch == '~' and !has_semi) {
                         switch (param) {
-                            '1', '7' => cursor.* = 0,
-                            '4', '8' => cursor.* = buf.items.len,
-                            '3' => { // Delete
+                            1, 7 => cursor.* = 0,
+                            4, 8 => cursor.* = buf.items.len,
+                            3 => { // Delete
                                 if (cursor.* < buf.items.len) {
                                     const next = utf8.nextBoundary(buf.items, cursor.*);
                                     buf.replaceRange(gpa, cursor.*, next - cursor.*, &.{}) catch {};
                                 }
                             },
+                            200 => return .paste_start,
                             else => {},
                         }
-                        return;
                     }
-                    if (ch >= 0x40 and ch <= 0x7E) return;
-                    param = ch;
+                    return .normal;
                 }
             },
             else => {},
         }
     } else if (b1 == 'O') {
-        const b2 = sys.readByte(sys.STDIN) orelse return;
+        const b2 = sys.readByte(sys.STDIN) orelse return .normal;
         switch (b2) {
             'H' => cursor.* = 0,
             'F' => cursor.* = buf.items.len,
             else => {},
         }
     }
+    return .normal;
 }
 
 fn handleTab(
@@ -317,10 +397,11 @@ fn handleTab(
 ) void {
     const before_cursor = buf.items[0..cursor.*];
     var word_start = cursor.*;
-    while (word_start > 0 and before_cursor[word_start - 1] != ' ' and before_cursor[word_start - 1] != '\t') : (word_start -= 1) {}
+    while (word_start > 0 and !isWordSep(before_cursor[word_start - 1])) : (word_start -= 1) {}
 
     const prefix = buf.items[word_start..cursor.*];
-    const is_first_word = std.mem.trim(u8, buf.items[0..word_start], " \t").len == 0;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, buf.items[0..word_start], '\n')) |nl| nl + 1 else 0;
+    const is_first_word = std.mem.trim(u8, buf.items[line_start..word_start], " \t").len == 0;
     const complete_cmd = is_first_word and
         !std.mem.startsWith(u8, prefix, "/") and
         !std.mem.startsWith(u8, prefix, "./") and
@@ -439,10 +520,44 @@ fn collectPathMatches(
     }
 }
 
+fn editorCharWidth(cp: u21) usize {
+    if (cp == '\n') return 2;
+    if (cp == '\t') return 1;
+    return utf8.codepointWidth(cp);
+}
+
+fn editorDisplayWidth(s: []const u8) usize {
+    var w: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const d = utf8.decodeNext(s[i..]);
+        if (d.len == 0) break;
+        w += editorCharWidth(d.cp);
+        i += d.len;
+    }
+    return w;
+}
+
+fn appendRenderedSlice(gpa: std.mem.Allocator, frame: *std.ArrayList(u8), s: []const u8, is_koreader: bool) !void {
+    for (s) |ch| {
+        if (ch == '\n') {
+            if (is_koreader) {
+                try frame.appendSlice(gpa, "\\n");
+            } else {
+                try frame.appendSlice(gpa, "\x1b[2m\\n\x1b[0m");
+            }
+        } else if (ch == '\t') {
+            try frame.append(gpa, ' ');
+        } else {
+            try frame.append(gpa, ch);
+        }
+    }
+}
+
 pub fn computeViewport(line: []const u8, raw_cursor: usize, max_disp_cells: usize) Viewport {
     const cursor = @min(raw_cursor, line.len);
-    const total_cells = utf8.displayWidth(line);
-    const cursor_cells = utf8.displayWidth(line[0..cursor]);
+    const total_cells = editorDisplayWidth(line);
+    const cursor_cells = editorDisplayWidth(line[0..cursor]);
 
     var view_start: usize = 0;
     var view_end: usize = line.len;
@@ -455,7 +570,7 @@ pub fn computeViewport(line: []const u8, raw_cursor: usize, max_disp_cells: usiz
             while (view_end < line.len) {
                 const d = utf8.decodeNext(line[view_end..]);
                 if (d.len == 0) break;
-                const w = utf8.codepointWidth(d.cp);
+                const w = editorCharWidth(d.cp);
                 if (acc + w > max_disp_cells -| 1) break;
                 acc += w;
                 view_end += d.len;
@@ -469,7 +584,7 @@ pub fn computeViewport(line: []const u8, raw_cursor: usize, max_disp_cells: usiz
             while (view_start > 0) {
                 const prev = utf8.prevBoundary(line, view_start);
                 const d = utf8.decodeNext(line[prev..view_start]);
-                const w = utf8.codepointWidth(d.cp);
+                const w = editorCharWidth(d.cp);
                 if (acc + w > budget) break;
                 acc += w;
                 view_start = prev;
@@ -511,9 +626,9 @@ fn redraw(
     const suffix: []const u8 = if (vp.end < line.len) ">" else "";
     const visible = line[vp.start..vp.end];
 
-    const visible_cells = utf8.displayWidth(visible);
+    const visible_cells = editorDisplayWidth(visible);
     const total_drawn = prompt_cells + prefix.len + visible_cells + suffix.len;
-    const after_cursor_cells = utf8.displayWidth(line[vp.cursor..vp.end]) + suffix.len;
+    const after_cursor_cells = editorDisplayWidth(line[vp.cursor..vp.end]) + suffix.len;
 
     var frame: std.ArrayList(u8) = .empty;
     defer frame.deinit(gpa);
@@ -521,7 +636,7 @@ fn redraw(
     frame.append(gpa, '\r') catch return;
     frame.appendSlice(gpa, prompt_styled) catch return;
     frame.appendSlice(gpa, prefix) catch return;
-    frame.appendSlice(gpa, visible) catch return;
+    appendRenderedSlice(gpa, &frame, visible, is_koreader) catch return;
     frame.appendSlice(gpa, suffix) catch return;
 
     if (!is_koreader) {
@@ -544,8 +659,8 @@ fn redraw(
     sys.writeAll(sys.STDOUT, frame.items);
 }
 
-test "computeViewport never panics on wide chars and narrow widths" {
-    const line = "ls 中文目录名称测试/文件名.txt";
+test "computeViewport never panics on wide chars, newlines and narrow widths" {
+    const line = "for p in 中文目录/*; do\n\techo \"$p\"\ndone";
     var cur: usize = 0;
     while (cur <= line.len) : (cur = if (cur < line.len) utf8.nextBoundary(line, cur) else line.len + 1) {
         inline for ([_]usize{ 4, 6, 10, 20, 80 }) |w| {
@@ -555,4 +670,18 @@ test "computeViewport never panics on wide chars and narrow widths" {
             try std.testing.expect(vp.end <= line.len);
         }
     }
+}
+
+test "History keeps multiline in memory without marking dirty" {
+    const gpa = std.testing.allocator;
+    var h = History{};
+    defer h.deinit(gpa);
+
+    h.add(gpa, "for i in 1 2; do\n  echo $i\ndone");
+    try std.testing.expectEqual(@as(usize, 1), h.entries.items.len);
+    try std.testing.expect(!h.dirty);
+
+    h.add(gpa, "ls -lah");
+    try std.testing.expectEqual(@as(usize, 2), h.entries.items.len);
+    try std.testing.expect(h.dirty);
 }

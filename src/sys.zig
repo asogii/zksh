@@ -1,6 +1,6 @@
 const std = @import("std");
-const linux = std.os.linux;
 const builtin = @import("builtin");
+const linux = std.os.linux;
 
 pub const STDIN: linux.fd_t = 0;
 pub const STDOUT: linux.fd_t = 1;
@@ -20,7 +20,7 @@ pub fn installTerminateHandlers() void {
     const act: linux.Sigaction = .{
         .handler = .{ .handler = handleTerminate },
         .mask = std.mem.zeroes(linux.sigset_t),
-        .flags = 0, // 不设 SA_RESTART，确保 SIGHUP/SIGTERM 能打断阻塞的 read()
+        .flags = 0,
     };
     std.posix.sigaction(.HUP, &act, null);
     std.posix.sigaction(.TERM, &act, null);
@@ -34,6 +34,11 @@ pub fn isErr(rc: usize) bool {
 pub fn isEintr(rc: usize) bool {
     const s: isize = @bitCast(rc);
     return s == -@as(isize, @intFromEnum(linux.E.INTR));
+}
+
+fn isNosys(rc: usize) bool {
+    const s: isize = @bitCast(rc);
+    return s == -@as(isize, @intFromEnum(linux.E.NOSYS));
 }
 
 pub fn writeAll(fd: linux.fd_t, data: []const u8) void {
@@ -96,11 +101,6 @@ pub const StatInfo = struct {
         return (self.mode & linux.S.IFMT) == linux.S.IFBLK;
     }
 };
-
-fn isNosys(rc: usize) bool {
-    const s: isize = @bitCast(rc);
-    return s == -@as(isize, @intFromEnum(linux.E.NOSYS));
-}
 
 const ArmStat64 = extern struct {
     dev: u64,
@@ -269,8 +269,9 @@ pub fn getWinsizeCols(fd: linux.fd_t) usize {
 pub const TtyGuard = struct {
     original: ?linux.termios = null,
     cooked_no_susp: ?linux.termios = null,
+    bracketed_paste: bool = false,
 
-    pub fn init() TtyGuard {
+    pub fn init(enable_bracketed_paste: bool) TtyGuard {
         const orig = std.posix.tcgetattr(STDIN) catch return .{};
         var cooked = orig;
         cooked.cc[@intFromEnum(linux.V.SUSP)] = 0;
@@ -278,6 +279,7 @@ pub const TtyGuard = struct {
         return .{
             .original = orig,
             .cooked_no_susp = cooked,
+            .bracketed_paste = enable_bracketed_paste,
         };
     }
 
@@ -297,15 +299,24 @@ pub const TtyGuard = struct {
         raw.cc[@intFromEnum(linux.V.MIN)] = 1;
         raw.cc[@intFromEnum(linux.V.TIME)] = 0;
         std.posix.tcsetattr(STDIN, .NOW, raw) catch {};
+        if (self.bracketed_paste) {
+            writeAll(STDOUT, "\x1b[?2004h");
+        }
     }
 
     pub fn exitRaw(self: *const TtyGuard) void {
+        if (self.bracketed_paste) {
+            writeAll(STDOUT, "\x1b[?2004l");
+        }
         if (self.cooked_no_susp) |cooked| {
             std.posix.tcsetattr(STDIN, .NOW, cooked) catch {};
         }
     }
 
     pub fn deinit(self: *const TtyGuard) void {
+        if (self.bracketed_paste) {
+            writeAll(STDOUT, "\x1b[?2004l");
+        }
         if (self.original) |orig| {
             std.posix.tcsetattr(STDIN, .NOW, orig) catch {};
         }
@@ -344,7 +355,7 @@ pub const IdNameCache = struct {
             if (line.len == 0 or line[0] == '#') continue;
             var cols = std.mem.splitScalar(u8, line, ':');
             const name = cols.next() orelse continue;
-            _ = cols.next() orelse continue; // passwd/x
+            _ = cols.next() orelse continue;
             const id_str = cols.next() orelse continue;
             const parsed = std.fmt.parseInt(u32, id_str, 10) catch continue;
             if (parsed == target_id) return name;

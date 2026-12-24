@@ -96,6 +96,15 @@ pub const InjectSpec = struct {
     col: ?usize,
 };
 
+pub fn hasLineContinuation(line: []const u8) bool {
+    var count: usize = 0;
+    var i = line.len;
+    while (i > 0 and line[i - 1] == '\\') : (i -= 1) {
+        count += 1;
+    }
+    return (count % 2) == 1;
+}
+
 pub fn parseInject(line: []const u8) ?InjectSpec {
     const idx = std.mem.lastIndexOf(u8, line, "|>") orelse return null;
     const left = std.mem.trim(u8, line[0..idx], " \t");
@@ -238,6 +247,8 @@ pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?
 }
 
 pub fn needsPosixShell(line: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, line, '\n') != null) return true;
+
     var in_single = false;
     var in_double = false;
     var escaped = false;
@@ -485,6 +496,11 @@ fn removeEnvKey(env_map: *EnvMap, key: []const u8) void {
 pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []const u8) !bool {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len == 0) return false;
+
+    if (std.mem.indexOfScalar(u8, line, '\n') != null) {
+        state.last_status = runPosixShell(gpa, state, line);
+        return false;
+    }
 
     if (needsPosixShell(trimmed)) {
         state.last_status = runPosixShell(gpa, state, trimmed);
@@ -827,6 +843,15 @@ pub fn restoreDefaultSignals() void {
     sys.setSignalDefault(.TERM);
 }
 
+test "hasLineContinuation parity" {
+    try std.testing.expect(!hasLineContinuation(""));
+    try std.testing.expect(!hasLineContinuation("echo hi"));
+    try std.testing.expect(hasLineContinuation("echo hi \\"));
+    try std.testing.expect(!hasLineContinuation("echo hi \\\\"));
+    try std.testing.expect(hasLineContinuation("echo hi \\\\\\"));
+    try std.testing.expect(!hasLineContinuation("echo hi \\ "));
+}
+
 test "splitAndExpand preserves single quotes and expands $?" {
     const gpa = std.testing.allocator;
     var words = try splitAndExpand(gpa, null, 42, "echo '$?' $? \"${?}\" c\\ d");
@@ -842,17 +867,18 @@ test "splitAndExpand preserves single quotes and expands $?" {
     try std.testing.expectEqualStrings("c d", words.items[4]);
 }
 
-test "needsPosixShell respects quotes and export" {
+test "needsPosixShell respects quotes, export and multiline" {
     try std.testing.expect(!needsPosixShell("echo 'a|b' \"c>d\""));
     try std.testing.expect(!needsPosixShell("export FOO=bar"));
     try std.testing.expect(needsPosixShell("ls -la | grep foo"));
     try std.testing.expect(needsPosixShell("FOO=1 env"));
+    try std.testing.expect(needsPosixShell("echo a\necho b"));
 }
 
 test "waitStatusToExitCode" {
     try std.testing.expectEqual(@as(u8, 0), waitStatusToExitCode(0));
     try std.testing.expectEqual(@as(u8, 2), waitStatusToExitCode(2 << 8));
-    try std.testing.expectEqual(@as(u8, 130), waitStatusToExitCode(2)); // SIGINT
+    try std.testing.expectEqual(@as(u8, 130), waitStatusToExitCode(2));
 }
 
 test "isValidIdentifier" {

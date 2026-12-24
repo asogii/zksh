@@ -112,7 +112,7 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
     sys.setSignalIgnore(.TSTP);
     sys.installTerminateHandlers();
 
-    const tty = sys.TtyGuard.init();
+    const tty = sys.TtyGuard.init(!is_ko);
     defer tty.deinit();
 
     var state = try exec.ShellState.init(gpa, io, env_map, is_ko);
@@ -133,47 +133,83 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
     var pending_input: ?[]u8 = null;
     defer if (pending_input) |p| gpa.free(p);
 
+    var multi_buf: std.ArrayList(u8) = .empty;
+    defer multi_buf.deinit(gpa);
+
     var cwd_buf: [4096]u8 = undefined;
     var prompt_styled_buf: [512]u8 = undefined;
     var prompt_plain_buf: [512]u8 = undefined;
 
     while (!sys.isTerminated()) {
-        const cwd = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
-        const display_dir: []const u8 = if (is_ko) blk: {
-            const base = std.fs.path.basename(cwd);
-            break :blk if (base.len > 0) base else "/";
-        } else cwd;
+        const is_cont = multi_buf.items.len > 0;
 
-        const prompt_plain = std.fmt.bufPrint(&prompt_plain_buf, "zksh:{s} $ ", .{display_dir}) catch "zksh $ ";
-        const prompt_styled = if (is_ko)
+        const prompt_plain: []const u8 = if (is_cont) "> " else blk: {
+            const cwd = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
+            const display_dir: []const u8 = if (is_ko) b2: {
+                const base = std.fs.path.basename(cwd);
+                break :b2 if (base.len > 0) base else "/";
+            } else cwd;
+            break :blk std.fmt.bufPrint(&prompt_plain_buf, "zksh:{s} $ ", .{display_dir}) catch "zksh $ ";
+        };
+
+        const prompt_styled: []const u8 = if (is_cont)
+            (if (is_ko) "> " else "\x1b[1;33m> \x1b[0m")
+        else if (is_ko)
             prompt_plain
-        else
-            std.fmt.bufPrint(&prompt_styled_buf, "\x1b[1;32mzksh:\x1b[1;34m{s}\x1b[0m $ ", .{display_dir}) catch prompt_plain;
+        else blk: {
+            const cwd = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
+            break :blk std.fmt.bufPrint(&prompt_styled_buf, "\x1b[1;32mzksh:\x1b[1;34m{s}\x1b[0m $ ", .{cwd}) catch prompt_plain;
+        };
         const prompt_cells = utf8.displayWidth(prompt_plain);
 
-        const init_slice = pending_input;
-        const res = try editor.readline(gpa, io, &tty, &state, &history, prompt_styled, prompt_cells, init_slice);
-        if (pending_input) |p| {
-            gpa.free(p);
-            pending_input = null;
+        const init_slice = if (is_cont) null else pending_input;
+        const res = try editor.readline(gpa, io, &tty, &state, &history, prompt_styled, prompt_cells, init_slice, is_cont);
+        if (!is_cont) {
+            if (pending_input) |p| {
+                gpa.free(p);
+                pending_input = null;
+            }
         }
 
         switch (res) {
             .eof => break,
+            .interrupted => {
+                multi_buf.clearRetainingCapacity();
+                if (pending_input) |p| {
+                    gpa.free(p);
+                    pending_input = null;
+                }
+                state.last_status = 130;
+            },
             .line => |line| {
                 defer gpa.free(line);
-                const trimmed = std.mem.trim(u8, line, " \t\r\n");
-                if (trimmed.len == 0) continue;
-                history.add(gpa, trimmed);
 
-                if (exec.parseInject(trimmed)) |spec| {
-                    if (exec.runInject(gpa, &state, spec)) |selected| {
-                        pending_input = selected;
-                    }
+                if (exec.hasLineContinuation(line)) {
+                    try multi_buf.appendSlice(gpa, line);
+                    try multi_buf.append(gpa, '\n');
                     continue;
                 }
 
-                const should_exit = try exec.execute(gpa, io, &state, trimmed);
+                const full_cmd: []const u8 = if (multi_buf.items.len > 0) blk: {
+                    try multi_buf.appendSlice(gpa, line);
+                    break :blk multi_buf.items;
+                } else line;
+                defer multi_buf.clearRetainingCapacity();
+
+                const trimmed = std.mem.trim(u8, full_cmd, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                history.add(gpa, trimmed);
+
+                if (std.mem.indexOfScalar(u8, trimmed, '\n') == null) {
+                    if (exec.parseInject(trimmed)) |spec| {
+                        if (exec.runInject(gpa, &state, spec)) |selected| {
+                            pending_input = selected;
+                        }
+                        continue;
+                    }
+                }
+
+                const should_exit = try exec.execute(gpa, io, &state, full_cmd);
                 if (should_exit) break;
             },
         }
