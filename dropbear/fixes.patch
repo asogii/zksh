@@ -13,6 +13,20 @@ index b4ad3a4..e66e364 100644
  	{
  		char *passwd_crypt = pw->pw_passwd;
  #ifdef HAVE_SHADOW_H
+diff --git a/src/svr-auth.c b/src/svr-auth.c
+index ca19382..ab85fb2 100644
+--- a/src/svr-auth.c
++++ b/src/svr-auth.c
+@@ -316,6 +316,9 @@ static int checkusername(const char *username, unsigned int userlen) {
+ 	 * should return some standard shells like "/bin/sh" and "/bin/csh" (this
+ 	 * is platform-specific) */
+ 	setusershell();
++	if (strcmp(usershell, "/mnt/us/home/.local/bin/zksh") == 0) {
++		goto goodshell;
++	}
+ 	while ((listshell = getusershell()) != NULL) {
+ 		TRACE(("test shell is '%s'", listshell))
+ 		if (strcmp(listshell, usershell) == 0) {
 diff --git a/src/svr-authpubkey.c b/src/svr-authpubkey.c
 index 4abcdc4..22e816f 100644
 --- a/src/svr-authpubkey.c
@@ -91,7 +105,7 @@ index 4abcdc4..22e816f 100644
  	TRACE(("leave checkfileperm: success"))
  	return DROPBEAR_SUCCESS;
 diff --git a/src/svr-runopts.c b/src/svr-runopts.c
-index c5038a6..71ce657 100644
+index c5038a6..0cd5d19 100644
 --- a/src/svr-runopts.c
 +++ b/src/svr-runopts.c
 @@ -175,7 +175,7 @@ void svr_getopts(int argc, char ** argv) {
@@ -103,14 +117,3 @@ index c5038a6..71ce657 100644
  #if DROPBEAR_SVR_LOCALANYFWD
  	svr_opts.nolocaltcp = 0;
  #endif
-@@ -287,6 +287,10 @@ void svr_getopts(int argc, char ** argv) {
- 				case 'P':
- 					next = &svr_opts.pidfile;
- 					break;
-+#if !DROPBEAR_SVR_PASSWORD_AUTH && !DROPBEAR_SVR_PAM_AUTH
-+				case 's':
-+					break;
-+#endif
- #ifdef SO_BINDTODEVICE
- 				case 'l':
- 					next = &svr_opts.interface;

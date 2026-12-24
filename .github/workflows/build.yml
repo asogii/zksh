@@ -100,7 +100,7 @@ jobs:
             CC=/tmp/zig-bin/arm-kindle-cc \
             AR=/tmp/zig-bin/arm-kindle-ar \
             RANLIB=/tmp/zig-bin/arm-kindle-ranlib \
-            CFLAGS="-Os" \
+            CFLAGS="-Os -Wno-undef" \
             LDFLAGS="-static -s"
 
           make -j"$(nproc)" PROGRAMS="dropbear"
