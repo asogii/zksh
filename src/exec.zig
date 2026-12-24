@@ -6,9 +6,15 @@ const ls = @import("ls.zig");
 pub const FALLBACK_SHELL = "/bin/sh";
 pub const EnvMap = std.process.Environ.Map;
 
+pub const Alias = struct {
+    name: []u8,
+    value: []u8,
+};
+
 pub const ShellState = struct {
     previous_dir: ?[]u8 = null,
     cached_commands: std.ArrayList([]u8) = .empty,
+    aliases: std.ArrayList(Alias) = .empty,
     is_koreader: bool = false,
     last_status: u8 = 0,
     exe_path: []u8,
@@ -34,14 +40,63 @@ pub const ShellState = struct {
         if (self.previous_dir) |p| gpa.free(p);
         for (self.cached_commands.items) |cmd| gpa.free(cmd);
         self.cached_commands.deinit(gpa);
+        self.clearAliases(gpa);
+        self.aliases.deinit(gpa);
         gpa.free(self.exe_path);
+    }
+
+    pub fn getAlias(self: *const ShellState, name: []const u8) ?[]const u8 {
+        for (self.aliases.items) |al| {
+            if (std.mem.eql(u8, al.name, name)) return al.value;
+        }
+        return null;
+    }
+
+    pub fn setAlias(self: *ShellState, gpa: std.mem.Allocator, name: []const u8, value: []const u8) !void {
+        for (self.aliases.items) |*al| {
+            if (std.mem.eql(u8, al.name, name)) {
+                const new_val = try gpa.dupe(u8, value);
+                gpa.free(al.value);
+                al.value = new_val;
+                return;
+            }
+        }
+        const name_copy = try gpa.dupe(u8, name);
+        errdefer gpa.free(name_copy);
+        const val_copy = try gpa.dupe(u8, value);
+        errdefer gpa.free(val_copy);
+        try self.aliases.append(gpa, .{ .name = name_copy, .value = val_copy });
+    }
+
+    pub fn removeAlias(self: *ShellState, gpa: std.mem.Allocator, name: []const u8) bool {
+        for (self.aliases.items, 0..) |al, idx| {
+            if (std.mem.eql(u8, al.name, name)) {
+                gpa.free(al.name);
+                gpa.free(al.value);
+                const last = self.aliases.items.len - 1;
+                if (idx != last) {
+                    self.aliases.items[idx] = self.aliases.items[last];
+                }
+                self.aliases.items.len = last;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn clearAliases(self: *ShellState, gpa: std.mem.Allocator) void {
+        for (self.aliases.items) |al| {
+            gpa.free(al.name);
+            gpa.free(al.value);
+        }
+        self.aliases.clearRetainingCapacity();
     }
 
     pub fn rehash(self: *ShellState, gpa: std.mem.Allocator, io: std.Io) !void {
         for (self.cached_commands.items) |cmd| gpa.free(cmd);
         self.cached_commands.clearRetainingCapacity();
 
-        const builtins = [_][]const u8{ "cd", "exit", "export", "ls", "quit", "rehash", "unset" };
+        const builtins = [_][]const u8{ "alias", "cd", "exit", "export", "ls", "quit", "rehash", "unalias", "unset" };
         for (builtins) |b| {
             try self.cached_commands.append(gpa, try gpa.dupe(u8, b));
         }
@@ -105,6 +160,140 @@ pub fn hasLineContinuation(line: []const u8) bool {
     return (count % 2) == 1;
 }
 
+pub fn isValidAliasName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |ch| {
+        if (ch <= 0x20 or ch == 0x7F) return false;
+        switch (ch) {
+            '=', '/', '\'', '"', '\\', '|', '&', ';', '<', '>', '(', ')', '$', '`' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn isAliasWordDelim(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '|' or ch == '&' or ch == ';' or ch == '<' or ch == '>' or ch == '(' or ch == ')';
+}
+
+pub fn expandAliasesSlice(gpa: std.mem.Allocator, aliases: []const Alias, line: []const u8) !?[]u8 {
+    if (aliases.len == 0 or line.len == 0) return null;
+
+    var seen: [16][]const u8 = undefined;
+    var seen_len: usize = 0;
+
+    var owned: ?[]u8 = null;
+    errdefer if (owned) |o| gpa.free(o);
+
+    while (seen_len < seen.len) {
+        const cur: []const u8 = owned orelse line;
+        var start: usize = 0;
+        while (start < cur.len and (cur[start] == ' ' or cur[start] == '\t')) : (start += 1) {}
+        if (start >= cur.len) break;
+
+        var word_end = start;
+        var has_escape_or_quote = false;
+        while (word_end < cur.len and !isAliasWordDelim(cur[word_end])) : (word_end += 1) {
+            const ch = cur[word_end];
+            if (ch == '\\' or ch == '\'' or ch == '"' or ch == '=') {
+                has_escape_or_quote = true;
+            }
+        }
+        if (has_escape_or_quote or word_end == start) break;
+
+        const word = cur[start..word_end];
+
+        var already_seen = false;
+        for (seen[0..seen_len]) |s| {
+            if (std.mem.eql(u8, s, word)) {
+                already_seen = true;
+                break;
+            }
+        }
+        if (already_seen) break;
+
+        var matched: ?Alias = null;
+        for (aliases) |al| {
+            if (std.mem.eql(u8, al.name, word)) {
+                matched = al;
+                break;
+            }
+        }
+        const al = matched orelse break;
+
+        seen[seen_len] = al.name;
+        seen_len += 1;
+
+        const next = try std.fmt.allocPrint(gpa, "{s}{s}", .{ al.value, cur[word_end..] });
+        if (owned) |o| gpa.free(o);
+        owned = next;
+    }
+
+    return owned;
+}
+
+pub fn expandAliases(gpa: std.mem.Allocator, state: *const ShellState, line: []const u8) !?[]u8 {
+    return expandAliasesSlice(gpa, state.aliases.items, line);
+}
+
+pub fn loadRcFile(gpa: std.mem.Allocator, io: std.Io, state: *ShellState) void {
+    const cfg_home = state.env_map.get("XDG_CONFIG_HOME") orelse return;
+    const path_z = std.fmt.allocPrintSentinel(gpa, "{s}/zksh/rc", .{cfg_home}, 0) catch return;
+    defer gpa.free(path_z);
+
+    const raw = sys.readFileAlloc(gpa, path_z.ptr, 128 * 1024) orelse return;
+    defer gpa.free(raw);
+
+    var multi_buf: std.ArrayList(u8) = .empty;
+    defer multi_buf.deinit(gpa);
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+            raw_line[0 .. raw_line.len - 1]
+        else
+            raw_line;
+
+        if (multi_buf.items.len == 0) {
+            const trimmed = std.mem.trim(u8, line, " \t");
+            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        }
+
+        if (hasLineContinuation(line)) {
+            multi_buf.appendSlice(gpa, line) catch {
+                multi_buf.clearRetainingCapacity();
+                continue;
+            };
+            multi_buf.append(gpa, '\n') catch {
+                multi_buf.clearRetainingCapacity();
+                continue;
+            };
+            continue;
+        }
+
+        const full_cmd: []const u8 = if (multi_buf.items.len > 0) blk: {
+            multi_buf.appendSlice(gpa, line) catch {
+                multi_buf.clearRetainingCapacity();
+                continue;
+            };
+            break :blk multi_buf.items;
+        } else line;
+        defer multi_buf.clearRetainingCapacity();
+
+        const trimmed_cmd = std.mem.trim(u8, full_cmd, " \t\r\n");
+        if (trimmed_cmd.len == 0) continue;
+
+        const should_stop = execute(gpa, io, state, full_cmd) catch false;
+        if (should_stop) break;
+    }
+
+    if (multi_buf.items.len > 0) {
+        _ = execute(gpa, io, state, multi_buf.items) catch false;
+    }
+
+    state.last_status = 0;
+}
+
 pub fn parseInject(line: []const u8) ?InjectSpec {
     const idx = std.mem.lastIndexOf(u8, line, "|>") orelse return null;
     const left = std.mem.trim(u8, line[0..idx], " \t");
@@ -166,6 +355,10 @@ pub fn stripAnsiAndControl(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?[]u8 {
+    const expanded_cmd = expandAliases(gpa, state, spec.cmd) catch null;
+    defer if (expanded_cmd) |e| gpa.free(e);
+    const cmd_to_run = expanded_cmd orelse spec.cmd;
+
     var fds: [2]linux.fd_t = undefined;
     if (sys.isErr(linux.pipe2(&fds, .{}))) return null;
 
@@ -197,7 +390,7 @@ pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?
         _ = linux.dup2(fds[1], sys.STDOUT);
         _ = linux.close(fds[1]);
 
-        execWrappedShell(gpa, spec.cmd, envp);
+        execWrappedShell(gpa, cmd_to_run, envp);
         linux.exit_group(127);
     }
 
@@ -502,12 +695,17 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []c
         return false;
     }
 
-    if (needsPosixShell(trimmed)) {
-        state.last_status = runPosixShell(gpa, state, trimmed);
+    const expanded = try expandAliases(gpa, state, trimmed);
+    defer if (expanded) |e| gpa.free(e);
+    const effective = if (expanded) |e| std.mem.trim(u8, e, " \t\r\n") else trimmed;
+    if (effective.len == 0) return false;
+
+    if (std.mem.indexOfScalar(u8, effective, '\n') != null or needsPosixShell(effective)) {
+        state.last_status = runPosixShell(gpa, state, effective);
         return false;
     }
 
-    var words = splitAndExpand(gpa, state.env_map, state.last_status, trimmed) catch {
+    var words = splitAndExpand(gpa, state.env_map, state.last_status, effective) catch {
         sys.writeAll(sys.STDERR, "zksh: syntax error: unclosed quote\n");
         state.last_status = 2;
         return false;
@@ -539,6 +737,14 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []c
         state.last_status = runCd(gpa, io, state, if (words.items.len > 1) words.items[1] else null);
         return false;
     }
+    if (std.mem.eql(u8, cmd, "alias")) {
+        state.last_status = runAlias(gpa, state, words.items[1..]);
+        return false;
+    }
+    if (std.mem.eql(u8, cmd, "unalias")) {
+        state.last_status = runUnalias(gpa, state, words.items[1..]);
+        return false;
+    }
     if (std.mem.eql(u8, cmd, "export")) {
         state.last_status = runExport(gpa, io, state, words.items[1..]);
         return false;
@@ -554,6 +760,102 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []c
 
     state.last_status = runExternal(gpa, state, words.items);
     return false;
+}
+
+fn appendSingleQuoted(gpa: std.mem.Allocator, out: *std.ArrayList(u8), val: []const u8) !void {
+    try out.append(gpa, '\'');
+    for (val) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(gpa, "'\\''");
+        } else {
+            try out.append(gpa, ch);
+        }
+    }
+    try out.append(gpa, '\'');
+}
+
+fn runAlias(gpa: std.mem.Allocator, state: *ShellState, args: []const []u8) u8 {
+    if (args.len == 0) {
+        var list: std.ArrayList(Alias) = .empty;
+        defer list.deinit(gpa);
+        list.appendSlice(gpa, state.aliases.items) catch return 1;
+        std.mem.sort(Alias, list.items, {}, struct {
+            fn lessThan(_: void, a: Alias, b: Alias) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        for (list.items) |al| {
+            out.appendSlice(gpa, "alias ") catch break;
+            out.appendSlice(gpa, al.name) catch break;
+            out.append(gpa, '=') catch break;
+            appendSingleQuoted(gpa, &out, al.value) catch break;
+            out.append(gpa, '\n') catch break;
+        }
+        sys.writeAll(sys.STDOUT, out.items);
+        return 0;
+    }
+
+    var ret: u8 = 0;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    for (args) |arg| {
+        if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+            const name = arg[0..eq];
+            const val = arg[eq + 1 ..];
+            if (!isValidAliasName(name)) {
+                var err_buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "zksh: alias: '{s}': invalid alias name\n", .{name}) catch "zksh: alias: invalid name\n";
+                sys.writeAll(sys.STDERR, msg);
+                ret = 1;
+                continue;
+            }
+            state.setAlias(gpa, name, val) catch {
+                ret = 1;
+                continue;
+            };
+        } else {
+            if (state.getAlias(arg)) |val| {
+                out.appendSlice(gpa, "alias ") catch continue;
+                out.appendSlice(gpa, arg) catch continue;
+                out.append(gpa, '=') catch continue;
+                appendSingleQuoted(gpa, &out, val) catch continue;
+                out.append(gpa, '\n') catch continue;
+            } else {
+                var err_buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "zksh: alias: '{s}': not found\n", .{arg}) catch "zksh: alias: not found\n";
+                sys.writeAll(sys.STDERR, msg);
+                ret = 1;
+            }
+        }
+    }
+    if (out.items.len > 0) sys.writeAll(sys.STDOUT, out.items);
+    return ret;
+}
+
+fn runUnalias(gpa: std.mem.Allocator, state: *ShellState, args: []const []u8) u8 {
+    if (args.len == 0) {
+        sys.writeAll(sys.STDERR, "zksh: unalias: usage: unalias [-a] name [name ...]\n");
+        return 2;
+    }
+
+    var ret: u8 = 0;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "-a")) {
+            state.clearAliases(gpa);
+            continue;
+        }
+        if (!state.removeAlias(gpa, arg)) {
+            var err_buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&err_buf, "zksh: unalias: '{s}': not found\n", .{arg}) catch "zksh: unalias: not found\n";
+            sys.writeAll(sys.STDERR, msg);
+            ret = 1;
+        }
+    }
+    return ret;
 }
 
 fn runExport(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []const []u8) u8 {
@@ -577,15 +879,9 @@ fn runExport(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []con
             const v = state.env_map.get(k) orelse "";
             out.appendSlice(gpa, "export ") catch break;
             out.appendSlice(gpa, k) catch break;
-            out.appendSlice(gpa, "='") catch break;
-            for (v) |ch| {
-                if (ch == '\'') {
-                    out.appendSlice(gpa, "'\\''") catch break;
-                } else {
-                    out.append(gpa, ch) catch break;
-                }
-            }
-            out.appendSlice(gpa, "'\n") catch break;
+            out.append(gpa, '=') catch break;
+            appendSingleQuoted(gpa, &out, v) catch break;
+            out.append(gpa, '\n') catch break;
         }
         sys.writeAll(sys.STDOUT, out.items);
         return 0;
@@ -852,6 +1148,42 @@ test "hasLineContinuation parity" {
     try std.testing.expect(!hasLineContinuation("echo hi \\ "));
 }
 
+test "isValidAliasName" {
+    try std.testing.expect(isValidAliasName("ll"));
+    try std.testing.expect(isValidAliasName(".."));
+    try std.testing.expect(isValidAliasName("ls-a"));
+    try std.testing.expect(!isValidAliasName(""));
+    try std.testing.expect(!isValidAliasName("a=b"));
+    try std.testing.expect(!isValidAliasName("a/b"));
+    try std.testing.expect(!isValidAliasName("a b"));
+}
+
+test "expandAliasesSlice handles chaining, cycles, pipes and bypass" {
+    const gpa = std.testing.allocator;
+    const aliases = [_]Alias{
+        .{ .name = @constCast("ll"), .value = @constCast("ls -lh") },
+        .{ .name = @constCast("ls"), .value = @constCast("ls -F") },
+        .{ .name = @constCast("a"), .value = @constCast("b") },
+        .{ .name = @constCast("b"), .value = @constCast("a") },
+    };
+
+    const e1 = (try expandAliasesSlice(gpa, &aliases, "ll /mnt")).?;
+    defer gpa.free(e1);
+    try std.testing.expectEqualStrings("ls -F -lh /mnt", e1);
+
+    const e2 = (try expandAliasesSlice(gpa, &aliases, "ll|head")).?;
+    defer gpa.free(e2);
+    try std.testing.expectEqualStrings("ls -F -lh|head", e2);
+
+    // Backslash bypasses alias expansion
+    try std.testing.expectEqual(@as(?[]u8, null), try expandAliasesSlice(gpa, &aliases, "\\ll /mnt"));
+
+    // Mutual cycle terminates cleanly without infinite loop
+    const e3 = (try expandAliasesSlice(gpa, &aliases, "a 123")).?;
+    defer gpa.free(e3);
+    try std.testing.expectEqualStrings("a 123", e3);
+}
+
 test "splitAndExpand preserves single quotes and expands $?" {
     const gpa = std.testing.allocator;
     var words = try splitAndExpand(gpa, null, 42, "echo '$?' $? \"${?}\" c\\ d");
@@ -867,9 +1199,11 @@ test "splitAndExpand preserves single quotes and expands $?" {
     try std.testing.expectEqualStrings("c d", words.items[4]);
 }
 
-test "needsPosixShell respects quotes, export and multiline" {
+test "needsPosixShell respects quotes, export, alias and multiline" {
     try std.testing.expect(!needsPosixShell("echo 'a|b' \"c>d\""));
     try std.testing.expect(!needsPosixShell("export FOO=bar"));
+    try std.testing.expect(!needsPosixShell("alias ll='ls -lh'"));
+    try std.testing.expect(!needsPosixShell("alias psg='ps | grep'"));
     try std.testing.expect(needsPosixShell("ls -la | grep foo"));
     try std.testing.expect(needsPosixShell("FOO=1 env"));
     try std.testing.expect(needsPosixShell("echo a\necho b"));

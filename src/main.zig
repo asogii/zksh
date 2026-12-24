@@ -118,6 +118,8 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
     var state = try exec.ShellState.init(gpa, io, env_map, is_ko);
     defer state.deinit(gpa);
 
+    exec.loadRcFile(gpa, io, &state);
+
     var history = editor.History.init(gpa, env_map);
     defer {
         history.save(gpa);
@@ -125,9 +127,9 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
     }
 
     if (is_ko) {
-        sys.writeAll(sys.STDOUT, "--- zksh ---\nBuiltins: ls, cd, export, unset, rehash, exit | Inject: cmd |> [row] [col]\n\n");
+        sys.writeAll(sys.STDOUT, "--- zksh ---\nBuiltins: ls, cd, alias, unalias, export, unset, rehash, exit | Inject: cmd |> [row] [col]\n\n");
     } else {
-        sys.writeAll(sys.STDOUT, "\x1b[1;36m--- zksh ---\x1b[0m\nBuiltins: ls, cd, export, unset, \x1b[33mrehash\x1b[0m, exit | Inject: cmd |> [row] [col]\n\n");
+        sys.writeAll(sys.STDOUT, "\x1b[1;36m--- zksh ---\x1b[0m\nBuiltins: ls, cd, alias, unalias, export, unset, \x1b[33mrehash\x1b[0m, exit | Inject: cmd |> [row] [col]\n\n");
     }
 
     var pending_input: ?[]u8 = null;

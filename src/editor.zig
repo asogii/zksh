@@ -420,6 +420,11 @@ fn handleTab(
                 matches.append(gpa, gpa.dupe(u8, cmd) catch continue) catch continue;
             }
         }
+        for (state.aliases.items) |al| {
+            if (std.mem.startsWith(u8, al.name, prefix)) {
+                matches.append(gpa, gpa.dupe(u8, al.name) catch continue) catch continue;
+            }
+        }
     } else {
         collectPathMatches(gpa, io, state.env_map, prefix, &matches);
     }
@@ -431,6 +436,21 @@ fn handleTab(
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lessThan);
+
+    // Deduplicate sorted matches (e.g. alias shadowing a command name)
+    if (matches.items.len > 1) {
+        var w: usize = 1;
+        var r: usize = 1;
+        while (r < matches.items.len) : (r += 1) {
+            if (std.mem.eql(u8, matches.items[r], matches.items[w - 1])) {
+                gpa.free(matches.items[r]);
+            } else {
+                matches.items[w] = matches.items[r];
+                w += 1;
+            }
+        }
+        matches.items.len = w;
+    }
 
     if (matches.items.len == 1) {
         const m = matches.items[0];
