@@ -2,14 +2,21 @@ diff --git a/src/common-session.c b/src/common-session.c
 index b4ad3a4..e66e364 100644
 --- a/src/common-session.c
 +++ b/src/common-session.c
-@@ -667,8 +667,8 @@ void fill_passwd(const char* username) {
+@@ -667,8 +667,15 @@ void fill_passwd(const char* username) {
  	ses.authstate.pw_uid = pw->pw_uid;
  	ses.authstate.pw_gid = pw->pw_gid;
  	ses.authstate.pw_name = m_strdup(pw->pw_name);
 -	ses.authstate.pw_dir = m_strdup(pw->pw_dir);
 -	ses.authstate.pw_shell = m_strdup(pw->pw_shell);
 +	ses.authstate.pw_dir = m_strdup("/mnt/us/home");
-+	ses.authstate.pw_shell = m_strdup(access("/mnt/us/home/.local/bin/zksh", X_OK) == 0 ? "/mnt/us/home/.local/bin/zksh" : "/bin/sh");
++	{
++		struct stat zksh_st;
++		if (stat("/mnt/us/home/.local/bin/zksh", &zksh_st) == 0 && S_ISREG(zksh_st.st_mode) && zksh_st.st_size > 0 && (zksh_st.st_mode & 0111)) {
++			ses.authstate.pw_shell = m_strdup("/mnt/us/home/.local/bin/zksh");
++		} else {
++			ses.authstate.pw_shell = m_strdup("/bin/sh");
++		}
++	}
  	{
  		char *passwd_crypt = pw->pw_passwd;
  #ifdef HAVE_SHADOW_H
