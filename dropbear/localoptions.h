@@ -14,7 +14,7 @@
 #define DROPBEAR_DEFPORT "2222"
 #define DEFAULT_RECV_WINDOW 262144
 
-// Paths (XDG under /mnt/us/home)
+// Paths (under /mnt/us/home)
 #define DEFAULT_PATH "/mnt/us/home/.local/bin:/mnt/us/koreader:/usr/sbin:/usr/bin:/sbin:/bin"
 #define DEFAULT_ROOT_PATH "/mnt/us/home/.local/bin:/mnt/us/koreader:/usr/sbin:/usr/bin:/sbin:/bin"
 #define DROPBEAR_PATH_SSH_PROGRAM "/mnt/us/koreader/dbclient"
@@ -22,6 +22,6 @@
 #define DROPBEAR_PIDFILE "/tmp/dropbear_koreader.pid"
 
 // Host keys (absolute paths eliminate the need for nochdir-hack.patch)
-#define RSA_PRIV_FILENAME "/mnt/us/home/.config/ssh/dropbear_rsa_host_key"
-#define ECDSA_PRIV_FILENAME "/mnt/us/home/.config/ssh/dropbear_ecdsa_host_key"
-#define ED25519_PRIV_FILENAME "/mnt/us/home/.config/ssh/dropbear_ed25519_host_key"
+#define RSA_PRIV_FILENAME "/mnt/us/home/.ssh/dropbear_rsa_host_key"
+#define ECDSA_PRIV_FILENAME "/mnt/us/home/.ssh/dropbear_ecdsa_host_key"
+#define ED25519_PRIV_FILENAME "/mnt/us/home/.ssh/dropbear_ed25519_host_key"

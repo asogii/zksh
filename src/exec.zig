@@ -457,6 +457,23 @@ pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?
     return null;
 }
 
+fn needsPosixDollar(line: []const u8, pos: usize) bool {
+    if (pos + 1 >= line.len) return false;
+    const next = line[pos + 1];
+    switch (next) {
+        '(', '\'', '$', '@', '*', '#', '!', '-', '0'...'9' => return true,
+        '?' => return false,
+        '{' => {
+            const name_start = pos + 2;
+            const close = std.mem.indexOfScalarPos(u8, line, name_start, '}') orelse return true;
+            const inner = line[name_start..close];
+            if (std.mem.eql(u8, inner, "?") or isValidIdentifier(inner)) return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
 pub fn needsPosixShell(line: []const u8) bool {
     if (std.mem.indexOfScalar(u8, line, '\n') != null) return true;
 
@@ -465,14 +482,20 @@ pub fn needsPosixShell(line: []const u8) bool {
     var escaped = false;
     var first_word_done = false;
     var seen_non_ws = false;
+    var at_word_start = true;
 
-    for (line, 0..) |ch, i| {
+    var i: usize = 0;
+    while (i < line.len) {
+        const ch = line[i];
         if (escaped) {
             escaped = false;
+            at_word_start = false;
+            i += 1;
             continue;
         }
         if (in_single) {
             if (ch == '\'') in_single = false;
+            i += 1;
             continue;
         }
         if (in_double) {
@@ -480,33 +503,69 @@ pub fn needsPosixShell(line: []const u8) bool {
                 escaped = true;
             } else if (ch == '"') {
                 in_double = false;
-            } else if (ch == '`' or (ch == '$' and i + 1 < line.len and line[i + 1] == '(')) {
+            } else if (ch == '`') {
+                return true;
+            } else if (ch == '$' and needsPosixDollar(line, i)) {
                 return true;
             }
+            i += 1;
             continue;
         }
         switch (ch) {
-            '\\' => escaped = true,
+            '\\' => {
+                escaped = true;
+                seen_non_ws = true;
+                at_word_start = false;
+                i += 1;
+            },
             '\'' => {
                 in_single = true;
                 seen_non_ws = true;
+                at_word_start = false;
+                i += 1;
             },
             '"' => {
                 in_double = true;
                 seen_non_ws = true;
+                at_word_start = false;
+                i += 1;
             },
             ' ', '\t' => {
                 if (seen_non_ws) first_word_done = true;
+                at_word_start = true;
+                i += 1;
             },
-            '|', '>', '<', '&', ';', '*', '?', '[', '`' => return true,
-            '$' => {
-                if (i + 1 < line.len and line[i + 1] == '(') return true;
+            '#' => {
+                if (at_word_start) break;
                 seen_non_ws = true;
+                at_word_start = false;
+                i += 1;
+            },
+            '|', '>', '<', '&', ';', '*', '?', '[', '`', '(', ')' => return true,
+            '$' => {
+                if (needsPosixDollar(line, i)) return true;
+                seen_non_ws = true;
+                at_word_start = false;
+                if (i + 1 < line.len and line[i + 1] == '?') {
+                    i += 2;
+                } else if (i + 1 < line.len and line[i + 1] == '{') {
+                    const close = std.mem.indexOfScalarPos(u8, line, i + 2, '}') orelse return true;
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
             },
             '=' => {
                 if (!first_word_done and seen_non_ws) return true;
+                seen_non_ws = true;
+                at_word_start = false;
+                i += 1;
             },
-            else => seen_non_ws = true,
+            else => {
+                seen_non_ws = true;
+                at_word_start = false;
+                i += 1;
+            },
         }
     }
     return false;
@@ -528,6 +587,8 @@ pub fn splitAndExpand(
     defer cur.deinit(gpa);
 
     var in_word = false;
+    var has_eq = false;
+    var after_assign_delim = false;
     var in_single = false;
     var in_double = false;
     var i: usize = 0;
@@ -571,13 +632,21 @@ pub fn splitAndExpand(
             if (in_word) {
                 try words.append(gpa, try cur.toOwnedSlice(gpa));
                 in_word = false;
+                has_eq = false;
+                after_assign_delim = false;
             }
             i += 1;
             continue;
         }
 
-        if (!in_word and ch == '~' and (i + 1 == line.len or line[i + 1] == '/' or line[i + 1] == ' ' or line[i + 1] == '\t')) {
+        if (!in_word and ch == '#') break;
+
+        const can_tilde = ch == '~' and
+            ((!in_word and (i + 1 == line.len or line[i + 1] == '/' or line[i + 1] == ' ' or line[i + 1] == '\t')) or
+                (in_word and has_eq and after_assign_delim and (i + 1 == line.len or line[i + 1] == '/' or line[i + 1] == ':' or line[i + 1] == ' ' or line[i + 1] == '\t')));
+        if (can_tilde) {
             in_word = true;
+            after_assign_delim = false;
             if (env_map) |m| {
                 if (m.get("HOME")) |home| {
                     try cur.appendSlice(gpa, home);
@@ -594,17 +663,29 @@ pub fn splitAndExpand(
         in_word = true;
         if (ch == '\'') {
             in_single = true;
+            after_assign_delim = false;
             i += 1;
         } else if (ch == '"') {
             in_double = true;
+            after_assign_delim = false;
             i += 1;
         } else if (ch == '\\' and i + 1 < line.len) {
             try cur.append(gpa, line[i + 1]);
+            after_assign_delim = false;
             i += 2;
         } else if (ch == '$') {
+            after_assign_delim = false;
             i = try appendEnvVar(gpa, env_map, last_status, &cur, line, i);
         } else {
             try cur.append(gpa, ch);
+            if (ch == '=' and !has_eq) {
+                has_eq = true;
+                after_assign_delim = true;
+            } else if (ch == ':' and has_eq) {
+                after_assign_delim = true;
+            } else {
+                after_assign_delim = false;
+            }
             i += 1;
         }
     }
@@ -737,7 +818,11 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []c
     const cmd = words.items[0];
     if (std.mem.eql(u8, cmd, "exit") or std.mem.eql(u8, cmd, "quit")) {
         if (words.items.len > 1) {
-            state.last_status = std.fmt.parseInt(u8, words.items[1], 10) catch 2;
+            if (std.fmt.parseInt(i64, words.items[1], 10)) |v| {
+                state.last_status = @truncate(@as(u64, @bitCast(v)));
+            } else |_| {
+                state.last_status = 2;
+            }
         }
         return true;
     }
@@ -1033,44 +1118,92 @@ fn runExternal(gpa: std.mem.Allocator, state: *const ShellState, words: []const 
 
     if (pid == 0) {
         restoreDefaultSignals();
-        var argv: std.ArrayList(?[*:0]u8) = .empty;
+        var argv: std.ArrayList(?[*:0]const u8) = .empty;
         for (words) |w| {
             const wz = gpa.dupeSentinel(u8, w, 0) catch linux.exit_group(127);
             argv.append(gpa, wz.ptr) catch linux.exit_group(127);
         }
         const argv_z = argv.toOwnedSliceSentinel(gpa, null) catch linux.exit_group(127);
-        execvpWithEnv(gpa, words[0], argv_z.ptr, envp.ptr, state.env_map.get("PATH"));
+        const exec_err = execvpWithEnv(gpa, words, argv_z.ptr, envp.ptr, state.env_map.get("PATH"));
 
         var err_buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&err_buf, "zksh: {s}: command not found\n", .{words[0]}) catch "zksh: exec failed\n";
+        if (exec_err == .NOENT) {
+            const msg = std.fmt.bufPrint(&err_buf, "zksh: {s}: command not found\n", .{words[0]}) catch "zksh: command not found\n";
+            sys.writeAll(sys.STDERR, msg);
+            linux.exit_group(127);
+        }
+        const msg = std.fmt.bufPrint(&err_buf, "zksh: {s}: {s}\n", .{ words[0], sys.errnoMessage(exec_err) }) catch "zksh: exec failed\n";
         sys.writeAll(sys.STDERR, msg);
-        linux.exit_group(127);
+        linux.exit_group(126);
     }
 
     return waitChild(pid);
 }
 
+fn execScriptViaFallback(
+    gpa: std.mem.Allocator,
+    script_z: [:0]const u8,
+    words: []const []u8,
+    envp: [*:null]const ?[*:0]const u8,
+) void {
+    var sh_argv: std.ArrayList(?[*:0]const u8) = .empty;
+    sh_argv.append(gpa, FALLBACK_SHELL) catch return;
+    sh_argv.append(gpa, script_z.ptr) catch return;
+    for (words[1..]) |w| {
+        const wz = gpa.dupeSentinel(u8, w, 0) catch return;
+        sh_argv.append(gpa, wz.ptr) catch return;
+    }
+    const sh_argv_z = sh_argv.toOwnedSliceSentinel(gpa, null) catch return;
+    _ = linux.execve(FALLBACK_SHELL, sh_argv_z.ptr, envp);
+}
+
 fn execvpWithEnv(
     gpa: std.mem.Allocator,
-    cmd: []const u8,
+    words: []const []u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
     path_env: ?[]const u8,
-) void {
+) linux.E {
+    const cmd = words[0];
     if (std.mem.indexOfScalar(u8, cmd, '/') != null) {
-        const cmd_z = gpa.dupeSentinel(u8, cmd, 0) catch return;
-        _ = linux.execve(cmd_z.ptr, argv, envp);
-        return;
+        const cmd_z = gpa.dupeSentinel(u8, cmd, 0) catch return .NOMEM;
+        const rc = linux.execve(cmd_z.ptr, argv, envp);
+        const err = sys.getErrno(rc);
+        if (err == .NOEXEC) {
+            execScriptViaFallback(gpa, cmd_z, words, envp);
+        } else if (err == .ACCES) {
+            if (sys.statPath(cmd_z.ptr, true)) |st| {
+                if (st.isDir()) return .ISDIR;
+            }
+        }
+        return err;
     }
 
     const search_path = path_env orelse "/usr/sbin:/usr/bin:/sbin:/bin";
+    var saved_err: linux.E = .NOENT;
     var it = std.mem.splitScalar(u8, search_path, ':');
     while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const full_z = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, cmd }, 0) catch continue;
-        _ = linux.execve(full_z.ptr, argv, envp);
-        gpa.free(full_z);
+        const full_z = if (dir.len == 0)
+            (gpa.dupeSentinel(u8, cmd, 0) catch continue)
+        else
+            (std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, cmd }, 0) catch continue);
+        defer gpa.free(full_z);
+
+        const rc = linux.execve(full_z.ptr, argv, envp);
+        const err = sys.getErrno(rc);
+        if (err == .NOEXEC) {
+            execScriptViaFallback(gpa, full_z, words, envp);
+            if (saved_err == .NOENT) saved_err = .NOEXEC;
+        } else if (err != .NOENT and err != .NOTDIR) {
+            if (err == .ACCES) {
+                if (sys.statPath(full_z.ptr, true)) |st| {
+                    if (st.isDir()) continue;
+                }
+            }
+            if (saved_err == .NOENT) saved_err = err;
+        }
     }
+    return saved_err;
 }
 
 fn runPosixShell(gpa: std.mem.Allocator, state: *const ShellState, line: []const u8) u8 {
@@ -1200,29 +1333,35 @@ test "expandAliasesSlice handles chaining, cycles, pipes and bypass" {
     try std.testing.expectEqualStrings("a 123", e3);
 }
 
-test "splitAndExpand preserves single quotes and expands $?" {
+test "splitAndExpand preserves single quotes, handles comments and expands $?" {
     const gpa = std.testing.allocator;
-    var words = try splitAndExpand(gpa, null, 42, "echo '$?' $? \"${?}\" c\\ d");
+    var words = try splitAndExpand(gpa, null, 42, "echo '$?' $? \"${?}\" c\\ d a#b # trailing comment");
     defer {
         for (words.items) |w| gpa.free(w);
         words.deinit(gpa);
     }
-    try std.testing.expectEqual(@as(usize, 5), words.items.len);
+    try std.testing.expectEqual(@as(usize, 6), words.items.len);
     try std.testing.expectEqualStrings("echo", words.items[0]);
     try std.testing.expectEqualStrings("$?", words.items[1]);
     try std.testing.expectEqualStrings("42", words.items[2]);
     try std.testing.expectEqualStrings("42", words.items[3]);
     try std.testing.expectEqualStrings("c d", words.items[4]);
+    try std.testing.expectEqualStrings("a#b", words.items[5]);
 }
 
-test "needsPosixShell respects quotes, export, alias and multiline" {
+test "needsPosixShell respects quotes, comments, parameter expansion and subshells" {
     try std.testing.expect(!needsPosixShell("echo 'a|b' \"c>d\""));
-    try std.testing.expect(!needsPosixShell("export FOO=bar"));
+    try std.testing.expect(!needsPosixShell("export FOO=bar # inline comment | ignored"));
     try std.testing.expect(!needsPosixShell("alias ll='ls -lh'"));
     try std.testing.expect(!needsPosixShell("alias psg='ps | grep'"));
+    try std.testing.expect(!needsPosixShell("echo ${HOME} $? ${?}"));
     try std.testing.expect(needsPosixShell("ls -la | grep foo"));
     try std.testing.expect(needsPosixShell("FOO=1 env"));
     try std.testing.expect(needsPosixShell("echo a\necho b"));
+    try std.testing.expect(needsPosixShell("(ls)"));
+    try std.testing.expect(needsPosixShell("echo ${FOO:-bar}"));
+    try std.testing.expect(needsPosixShell("echo \"${#FOO}\""));
+    try std.testing.expect(needsPosixShell("echo $$"));
 }
 
 test "waitStatusToExitCode" {

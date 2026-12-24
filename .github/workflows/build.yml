@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ZIG_VER: "0.17.1"
@@ -29,17 +29,14 @@ jobs:
 
       - name: Cross-compile zksh (ARMv7 soft-float musl)
         run: |
-          zig build \
-            -Dtarget=arm-linux-musleabi \
-            -Dcpu=generic+v7a \
-            -Doptimize=small
-          file zig-out/bin/zksh
-          readelf -h zig-out/bin/zksh | grep -E 'Machine:|Flags:'
+          zig build kindle
+          file zig-out/kindle/bin/zksh
+          readelf -h zig-out/kindle/bin/zksh | grep -E 'Machine:|Flags:'
 
       - uses: actions/upload-artifact@v7
         with:
           name: zksh-kindle-armv7
-          path: zig-out/bin/zksh
+          path: zig-out/kindle/bin/zksh
 
   build-dropbear:
     runs-on: ubuntu-latest
@@ -54,56 +51,8 @@ jobs:
           tar -xf "/tmp/${ZIG_TAR}" -C /tmp
           echo "/tmp/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
 
-      - name: Prepare zig cc toolchain wrappers
-        run: |
-          mkdir -p /tmp/zig-bin
-          cat <<'EOF' > /tmp/zig-bin/arm-kindle-cc
-          #!/bin/sh
-          exec zig cc -target arm-linux-musleabi -mcpu=generic+v7a "$@"
-          EOF
-          cat <<'EOF' > /tmp/zig-bin/arm-kindle-ar
-          #!/bin/sh
-          exec zig ar "$@"
-          EOF
-          cat <<'EOF' > /tmp/zig-bin/arm-kindle-ranlib
-          #!/bin/sh
-          exec zig ranlib "$@"
-          EOF
-          chmod +x /tmp/zig-bin/arm-kindle-*
-
       - name: Fetch, patch and build static Dropbear
-        run: |
-          VER="$(tr -d '[:space:]' < dropbear/dropbear-version)"
-          curl -fsSL --retry 3 \
-            "https://github.com/mkj/dropbear/archive/refs/tags/${VER}.tar.gz" \
-            -o /tmp/dropbear.tar.gz
-          mkdir -p /tmp/dropbear-src
-          tar -xzf /tmp/dropbear.tar.gz --strip-components=1 -C /tmp/dropbear-src
-
-          cd /tmp/dropbear-src
-          patch -p1 < "${GITHUB_WORKSPACE}/dropbear/fixes.patch"
-          cp "${GITHUB_WORKSPACE}/dropbear/localoptions.h" .
-
-          ./configure \
-            --host=arm-linux-musleabi \
-            --disable-harden \
-            --disable-zlib \
-            --disable-lastlog \
-            --disable-utmp \
-            --disable-wtmp \
-            --enable-openpty \
-            --enable-syslog \
-            CC=/tmp/zig-bin/arm-kindle-cc \
-            AR=/tmp/zig-bin/arm-kindle-ar \
-            RANLIB=/tmp/zig-bin/arm-kindle-ranlib \
-            CFLAGS="-Os -Wno-undef" \
-            LDFLAGS="-static -s"
-
-          make -j"$(nproc)" PROGRAMS="dropbear"
-          chmod +x dropbear
-
-          mkdir -p "${GITHUB_WORKSPACE}/dist"
-          cp dropbear "${GITHUB_WORKSPACE}/dist/dropbear"
+        run: bash ./build_dropbear.sh
 
       - name: Verify Dropbear ELF
         run: |
@@ -120,6 +69,8 @@ jobs:
     needs: [build-zksh, build-dropbear]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 

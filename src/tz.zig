@@ -19,10 +19,10 @@ pub const TzCache = struct {
                     if (loadTzifFromName(gpa, trimmed[1..])) |c| return c;
                     return .{};
                 }
+                if (loadTzifFromName(gpa, trimmed)) |c| return c;
                 if (parsePosixTzOffset(trimmed)) |off| {
                     return .{ .fixed_offset = off };
                 }
-                if (loadTzifFromName(gpa, trimmed)) |c| return c;
                 return .{};
             }
         }
@@ -51,7 +51,7 @@ pub const TzCache = struct {
         if (self.timecnt == 0) return readTtinfoOffset(data, self.ttinfo_off, 0);
 
         const first_t = readTransition(data, self.transitions_off, 0, self.is_v2);
-        if (utc_sec < first_t) return readTtinfoOffset(data, self.ttinfo_off, 0);
+        if (utc_sec < first_t) return firstStdOffset(data, self.ttinfo_off, self.typecnt);
 
         var lo: u32 = 0;
         var hi: u32 = self.timecnt;
@@ -95,7 +95,7 @@ fn loadTzifFile(gpa: std.mem.Allocator, path_z: [*:0]const u8) ?TzCache {
 fn parseTzif(data: []u8) ?TzCache {
     const v1 = parseBlock(data, 0, false) orelse return null;
     const version = data[4];
-    if (version == '2' or version == '3') {
+    if (version == '2' or version == '3' or version == '4') {
         if (parseBlock(data, v1.next_off, true)) |v2| {
             return .{
                 .tzif_buf = data,
@@ -169,9 +169,20 @@ fn readTransition(data: []const u8, off: usize, idx: u32, is_v2: bool) i64 {
     return std.mem.readInt(i32, data[p..][0..4], .big);
 }
 
-fn readTtinfoOffset(data: []const u8, off: usize, type_idx: u8) i32 {
+fn readTtinfoOffset(data: []const u8, off: usize, type_idx: u32) i32 {
     const p = off + @as(usize, type_idx) * 6;
     return std.mem.readInt(i32, data[p..][0..4], .big);
+}
+
+fn firstStdOffset(data: []const u8, ttinfo_off: usize, typecnt: u32) i32 {
+    var idx: u32 = 0;
+    while (idx < typecnt) : (idx += 1) {
+        const p = ttinfo_off + @as(usize, idx) * 6;
+        if (data[p + 4] == 0) {
+            return std.mem.readInt(i32, data[p..][0..4], .big);
+        }
+    }
+    return readTtinfoOffset(data, ttinfo_off, 0);
 }
 
 /// Parses POSIX TZ offset (e.g. "CST-8", "UTC0", "EST5EDT", "<+0530>-5:30").
@@ -254,4 +265,31 @@ test "parseTzif v1 synthetic" {
 
     const cache = parseTzif(&buf).?;
     try std.testing.expectEqual(@as(i32, 28800), cache.offsetFor(1_700_000_000));
+}
+
+test "parseTzif v4 prefers first non-DST ttinfo before first transition" {
+    // v1 block: 0 transitions, 1 ttinfo; v4 block: 1 transition at t=1000, 2 ttinfo (0=DST +7200, 1=STD +3600)
+    var buf: [(44 + 6) + (44 + 8 + 1 + 12)]u8 = @splat(0);
+    @memcpy(buf[0..4], "TZif");
+    buf[4] = '4';
+    std.mem.writeInt(u32, buf[36..40], 1, .big);
+
+    const base = 50;
+    @memcpy(buf[base..][0..4], "TZif");
+    buf[base + 4] = '4';
+    std.mem.writeInt(u32, buf[base + 32 ..][0..4], 1, .big); // timecnt = 1
+    std.mem.writeInt(u32, buf[base + 36 ..][0..4], 2, .big); // typecnt = 2
+    std.mem.writeInt(i64, buf[base + 44 ..][0..8], 1000, .big);
+    buf[base + 52] = 0; // transition -> type 0 (DST)
+    // ttinfo[0]: +7200, dst=1
+    std.mem.writeInt(i32, buf[base + 53 ..][0..4], 7200, .big);
+    buf[base + 57] = 1;
+    // ttinfo[1]: +3600, dst=0
+    std.mem.writeInt(i32, buf[base + 59 ..][0..4], 3600, .big);
+    buf[base + 63] = 0;
+
+    const cache = parseTzif(&buf).?;
+    try std.testing.expect(cache.is_v2);
+    try std.testing.expectEqual(@as(i32, 3600), cache.offsetFor(500));
+    try std.testing.expectEqual(@as(i32, 7200), cache.offsetFor(1500));
 }

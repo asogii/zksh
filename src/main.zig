@@ -32,7 +32,9 @@ fn setupEnvironment(gpa: std.mem.Allocator, env_map: *exec.EnvMap) void {
             }
         }
         if (!has_bin) {
-            if (std.fmt.allocPrint(gpa, "{s}:{s}", .{ KINDLE_LOCAL_BIN, cur_path }) catch null) |new_path| {
+            if (cur_path.len == 0) {
+                env_map.put("PATH", KINDLE_LOCAL_BIN) catch {};
+            } else if (std.fmt.allocPrint(gpa, "{s}:{s}", .{ KINDLE_LOCAL_BIN, cur_path }) catch null) |new_path| {
                 defer gpa.free(new_path);
                 env_map.put("PATH", new_path) catch {};
             }
@@ -132,9 +134,9 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
     }
 
     if (is_ko) {
-        sys.writeAll(sys.STDOUT, "--- zksh ---\nBuiltins: ls, cd, alias, unalias, export, unset, rehash, exit | Inject: cmd |> [row] [col]\n\n");
+        sys.writeAll(sys.STDOUT, "--- zksh ---\nBuiltins: ls, cd, alias, unalias, export, unset, rehash, exit, quit | Inject: cmd |> [row] [col]\n\n");
     } else {
-        sys.writeAll(sys.STDOUT, "\x1b[1;36m--- zksh ---\x1b[0m\nBuiltins: ls, cd, alias, unalias, export, unset, \x1b[33mrehash\x1b[0m, exit | Inject: cmd |> [row] [col]\n\n");
+        sys.writeAll(sys.STDOUT, "\x1b[1;36m--- zksh ---\x1b[0m\nBuiltins: ls, cd, alias, unalias, export, unset, \x1b[33mrehash\x1b[0m, exit, quit | Inject: cmd |> [row] [col]\n\n");
     }
 
     var pending_input: ?[]u8 = null;
@@ -144,31 +146,20 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
     defer multi_buf.deinit(gpa);
 
     var cwd_buf: [4096]u8 = undefined;
-    var prompt_styled_buf: [512]u8 = undefined;
-    var prompt_plain_buf: [512]u8 = undefined;
 
     while (!sys.isTerminated()) {
         const is_cont = multi_buf.items.len > 0;
-        const cwd: []const u8 = if (is_cont) "" else (if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/");
-
-        const prompt_plain: []const u8 = if (is_cont) "> " else blk: {
-            const display_dir: []const u8 = if (is_ko) b2: {
+        const prompt_dir: []const u8 = if (is_cont) "" else blk: {
+            const cwd = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
+            if (is_ko) {
                 const base = std.fs.path.basename(cwd);
-                break :b2 if (base.len > 0) base else "/";
-            } else cwd;
-            break :blk std.fmt.bufPrint(&prompt_plain_buf, "zksh:{s} $ ", .{display_dir}) catch "zksh $ ";
+                break :blk if (base.len > 0) base else "/";
+            }
+            break :blk cwd;
         };
 
-        const prompt_styled: []const u8 = if (is_cont)
-            (if (is_ko) "> " else "\x1b[1;33m> \x1b[0m")
-        else if (is_ko)
-            prompt_plain
-        else
-            std.fmt.bufPrint(&prompt_styled_buf, "\x1b[1;32mzksh:\x1b[1;34m{s}\x1b[0m $ ", .{cwd}) catch prompt_plain;
-        const prompt_cells = utf8.displayWidth(prompt_plain);
-
         const init_slice = if (is_cont) null else pending_input;
-        const res = try editor.readline(gpa, io, &tty, &state, &history, prompt_styled, prompt_cells, init_slice, is_cont);
+        const res = try editor.readline(gpa, io, &tty, &state, &history, prompt_dir, init_slice, is_cont);
         if (!is_cont) {
             if (pending_input) |p| {
                 gpa.free(p);
@@ -224,8 +215,10 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
 }
 
 test {
+    _ = sys;
     _ = utf8;
     _ = tz;
+    _ = ls;
     _ = exec;
     _ = editor;
 }

@@ -60,6 +60,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
                     opts.human = true;
                 } else if (std.mem.eql(u8, arg, "--classify")) {
                     opts.classify = true;
+                } else if (std.mem.eql(u8, arg, "--reverse")) {
+                    opts.reverse = true;
                 } else if (std.mem.eql(u8, arg, "--color") or std.mem.eql(u8, arg, "--color=always")) {
                     opts.color_mode = .always;
                 } else if (std.mem.eql(u8, arg, "--color=auto")) {
@@ -67,7 +69,18 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
                 } else if (std.mem.eql(u8, arg, "--color=never")) {
                     opts.color_mode = .never;
                 } else if (std.mem.startsWith(u8, arg, "--width=")) {
-                    opts.width_override = std.fmt.parseInt(usize, arg["--width=".len..], 10) catch 0;
+                    const val = arg["--width=".len..];
+                    opts.width_override = std.fmt.parseInt(usize, val, 10) catch {
+                        var err_buf: [256]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&err_buf, "ls: invalid line width: '{s}'\n", .{val}) catch "ls: invalid line width\n";
+                        sys.writeAll(sys.STDERR, msg);
+                        return 2;
+                    };
+                } else {
+                    var err_buf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&err_buf, "ls: unrecognized option '{s}'\n", .{arg}) catch "ls: unrecognized option\n";
+                    sys.writeAll(sys.STDERR, msg);
+                    return 2;
                 }
                 continue;
             }
@@ -97,15 +110,29 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
                         opts.sort_time = false;
                     },
                     'w' => {
-                        if (j + 1 < arg.len) {
-                            opts.width_override = std.fmt.parseInt(usize, arg[j + 1 ..], 10) catch 0;
-                            break;
-                        } else if (i + 1 < args.len) {
+                        const val: []const u8 = if (j + 1 < arg.len)
+                            arg[j + 1 ..]
+                        else if (i + 1 < args.len) blk: {
                             i += 1;
-                            opts.width_override = std.fmt.parseInt(usize, args[i], 10) catch 0;
-                        }
+                            break :blk args[i];
+                        } else {
+                            sys.writeAll(sys.STDERR, "ls: option requires an argument -- 'w'\n");
+                            return 2;
+                        };
+                        opts.width_override = std.fmt.parseInt(usize, val, 10) catch {
+                            var err_buf: [256]u8 = undefined;
+                            const msg = std.fmt.bufPrint(&err_buf, "ls: invalid line width: '{s}'\n", .{val}) catch "ls: invalid line width\n";
+                            sys.writeAll(sys.STDERR, msg);
+                            return 2;
+                        };
+                        break;
                     },
-                    else => {},
+                    else => |ch| {
+                        var err_buf: [64]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&err_buf, "ls: invalid option -- '{c}'\n", .{ch}) catch "ls: invalid option\n";
+                        sys.writeAll(sys.STDERR, msg);
+                        return 2;
+                    },
                 }
             }
             continue;
@@ -160,29 +187,30 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
         defer gpa.free(p_z);
 
         const trailing_slash = p.len > 0 and p[p.len - 1] == '/';
-        if ((opts.long or opts.classify) and !trailing_slash) {
-            if (sys.statPath(p_z.ptr, false)) |lst| {
-                if (lst.isLnk()) {
+        switch (sys.statPathResult(p_z.ptr, false)) {
+            .err => |err| {
+                var err_buf: [512]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "ls: cannot access '{s}': {s}\n", .{ p, sys.errnoMessage(err) }) catch "ls: error\n";
+                sys.writeAll(sys.STDERR, msg);
+                exit_code = 2;
+            },
+            .ok => |lst| {
+                if (lst.isDir()) {
+                    dir_paths.append(gpa, p) catch return 1;
+                } else if (lst.isLnk() and !trailing_slash and !(opts.long or opts.classify)) {
+                    if (sys.statPath(p_z.ptr, true)) |target_st| {
+                        if (target_st.isDir()) {
+                            dir_paths.append(gpa, p) catch return 1;
+                            continue;
+                        }
+                    }
                     const entry = buildEntry(gpa, p, p_z, lst, opts.long) catch return 1;
                     file_entries.append(gpa, entry) catch return 1;
-                    continue;
+                } else {
+                    const entry = buildEntry(gpa, p, p_z, lst, opts.long) catch return 1;
+                    file_entries.append(gpa, entry) catch return 1;
                 }
-            }
-        }
-        if (sys.statPath(p_z.ptr, true)) |st| {
-            if (st.isDir()) {
-                dir_paths.append(gpa, p) catch return 1;
-                continue;
-            }
-        }
-        if (sys.statPath(p_z.ptr, false)) |st| {
-            const entry = buildEntry(gpa, p, p_z, st, opts.long) catch return 1;
-            file_entries.append(gpa, entry) catch return 1;
-        } else {
-            var err_buf: [512]u8 = undefined;
-            const msg = std.fmt.bufPrint(&err_buf, "ls: cannot access '{s}': No such file or directory\n", .{p}) catch "ls: error\n";
-            sys.writeAll(sys.STDERR, msg);
-            exit_code = 2;
+            },
         }
     }
 
@@ -220,9 +248,9 @@ fn listDir(
     id_cache: *sys.IdNameCache,
     tz_cache: *const tz.TzCache,
 ) bool {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
         var err_buf: [512]u8 = undefined;
-        const msg = std.fmt.bufPrint(&err_buf, "ls: cannot open directory '{s}'\n", .{dir_path}) catch "ls: error\n";
+        const msg = std.fmt.bufPrint(&err_buf, "ls: cannot open directory '{s}': {s}\n", .{ dir_path, @errorName(err) }) catch "ls: error\n";
         sys.writeAll(sys.STDERR, msg);
         return false;
     };
@@ -235,10 +263,11 @@ fn listDir(
     }
 
     const needs_stat = opts.long or opts.classify or opts.sort_time or opts.sort_size or use_color;
+    var had_err = false;
 
     if (opts.all) {
-        appendDirEntry(gpa, &entries, dir_path, ".", needs_stat, opts.long) catch return false;
-        appendDirEntry(gpa, &entries, dir_path, "..", needs_stat, opts.long) catch return false;
+        appendDirEntry(gpa, &entries, dir_path, ".", needs_stat, opts.long, &had_err) catch return false;
+        appendDirEntry(gpa, &entries, dir_path, "..", needs_stat, opts.long, &had_err) catch return false;
     }
 
     var it = dir.iterate();
@@ -247,12 +276,12 @@ fn listDir(
         if (name.len > 0 and name[0] == '.') {
             if (!opts.all and !opts.almost_all) continue;
         }
-        appendDirEntry(gpa, &entries, dir_path, name, needs_stat, opts.long) catch return false;
+        appendDirEntry(gpa, &entries, dir_path, name, needs_stat, opts.long, &had_err) catch return false;
     }
 
     sortEntries(entries.items, opts);
     renderEntries(gpa, out, entries.items, opts, use_color, stdout_is_tty, term_width, id_cache, tz_cache) catch return false;
-    return true;
+    return !had_err;
 }
 
 fn appendDirEntry(
@@ -262,13 +291,22 @@ fn appendDirEntry(
     name: []const u8,
     needs_stat: bool,
     read_target: bool,
+    had_err: *bool,
 ) !void {
     if (needs_stat) {
         const full_z = try joinPathZ(gpa, dir_path, name);
         defer gpa.free(full_z);
-        if (sys.statPath(full_z.ptr, false)) |st| {
-            try entries.append(gpa, try buildEntry(gpa, name, full_z, st, read_target));
-            return;
+        switch (sys.statPathResult(full_z.ptr, false)) {
+            .ok => |st| {
+                try entries.append(gpa, try buildEntry(gpa, name, full_z, st, read_target));
+                return;
+            },
+            .err => |err| {
+                var err_buf: [512]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "ls: cannot access '{s}': {s}\n", .{ full_z, sys.errnoMessage(err) }) catch "ls: error\n";
+                sys.writeAll(sys.STDERR, msg);
+                had_err.* = true;
+            },
         }
     }
     try entries.append(gpa, .{
@@ -364,24 +402,30 @@ fn renderEntries(
         var num_buf: [32]u8 = undefined;
 
         for (entries) |e| {
-            const nl = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.nlink}) catch "";
+            const nl = if (e.has_stat) (std.fmt.bufPrint(&num_buf, "{d}", .{e.st.nlink}) catch "") else "?";
             max_nlink_w = @max(max_nlink_w, nl.len);
-            const sz = formatSize(e.st.size, opts.human, &num_buf);
+            const sz = if (e.has_stat) formatSize(e.st.size, opts.human, &num_buf) else "?";
             max_size_w = @max(max_size_w, sz.len);
         }
 
         for (entries) |e| {
-            var mode_buf: [10]u8 = undefined;
-            formatMode(e.st, &mode_buf);
-            try out.appendSlice(gpa, &mode_buf);
+            if (e.has_stat) {
+                var mode_buf: [10]u8 = undefined;
+                formatMode(e.st, &mode_buf);
+                try out.appendSlice(gpa, &mode_buf);
+            } else {
+                try out.appendSlice(gpa, "??????????");
+            }
             try out.append(gpa, ' ');
 
-            const nl = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.nlink}) catch "1";
+            const nl = if (e.has_stat) (std.fmt.bufPrint(&num_buf, "{d}", .{e.st.nlink}) catch "1") else "?";
             try appendSpaces(gpa, out, max_nlink_w - nl.len);
             try out.appendSlice(gpa, nl);
             try out.append(gpa, ' ');
 
-            if (id_cache.uidName(e.st.uid)) |u| {
+            if (!e.has_stat) {
+                try out.append(gpa, '?');
+            } else if (id_cache.uidName(e.st.uid)) |u| {
                 try out.appendSlice(gpa, u);
             } else {
                 const u = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.uid}) catch "0";
@@ -389,7 +433,9 @@ fn renderEntries(
             }
             try out.append(gpa, ' ');
 
-            if (id_cache.gidName(e.st.gid)) |g| {
+            if (!e.has_stat) {
+                try out.append(gpa, '?');
+            } else if (id_cache.gidName(e.st.gid)) |g| {
                 try out.appendSlice(gpa, g);
             } else {
                 const g = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.gid}) catch "0";
@@ -397,12 +443,12 @@ fn renderEntries(
             }
             try out.append(gpa, ' ');
 
-            const sz = formatSize(e.st.size, opts.human, &num_buf);
+            const sz = if (e.has_stat) formatSize(e.st.size, opts.human, &num_buf) else "?";
             try appendSpaces(gpa, out, max_size_w - sz.len);
             try out.appendSlice(gpa, sz);
             try out.append(gpa, ' ');
 
-            const ts = formatTimestamp(e.st.mtime_sec, tz_cache, &num_buf);
+            const ts = if (e.has_stat) formatTimestamp(e.st.mtime_sec, tz_cache, &num_buf) else "????-??-?? ??:??";
             try out.appendSlice(gpa, ts);
             try out.append(gpa, ' ');
 
@@ -535,13 +581,28 @@ fn formatMode(st: sys.StatInfo, buf: *[10]u8) void {
     buf[0] = if (st.isDir()) 'd' else if (st.isLnk()) 'l' else if (st.isChr()) 'c' else if (st.isBlk()) 'b' else if (st.isFifo()) 'p' else if (st.isSock()) 's' else '-';
     buf[1] = if ((m & 0o400) != 0) 'r' else '-';
     buf[2] = if ((m & 0o200) != 0) 'w' else '-';
-    buf[3] = if ((m & 0o100) != 0) 'x' else '-';
+    buf[3] = if ((m & 0o4000) != 0)
+        (if ((m & 0o100) != 0) 's' else 'S')
+    else if ((m & 0o100) != 0)
+        'x'
+    else
+        '-';
     buf[4] = if ((m & 0o040) != 0) 'r' else '-';
     buf[5] = if ((m & 0o020) != 0) 'w' else '-';
-    buf[6] = if ((m & 0o010) != 0) 'x' else '-';
+    buf[6] = if ((m & 0o2000) != 0)
+        (if ((m & 0o010) != 0) 's' else 'S')
+    else if ((m & 0o010) != 0)
+        'x'
+    else
+        '-';
     buf[7] = if ((m & 0o004) != 0) 'r' else '-';
     buf[8] = if ((m & 0o002) != 0) 'w' else '-';
-    buf[9] = if ((m & 0o001) != 0) 'x' else '-';
+    buf[9] = if ((m & 0o1000) != 0)
+        (if ((m & 0o001) != 0) 't' else 'T')
+    else if ((m & 0o001) != 0)
+        'x'
+    else
+        '-';
 }
 
 fn formatSize(size: i64, human: bool, buf: *[32]u8) []const u8 {
@@ -560,4 +621,13 @@ fn formatSize(size: i64, human: bool, buf: *[32]u8) []const u8 {
         return std.fmt.bufPrint(buf, "{d:.1}{c}", .{ val, units[u_idx] }) catch "0";
     }
     return std.fmt.bufPrint(buf, "{d:.0}{c}", .{ val, units[u_idx] }) catch "0";
+}
+
+test "formatMode renders suid, sgid and sticky bits" {
+    var buf: [10]u8 = undefined;
+    formatMode(.{ .mode = linux.S.IFREG | 0o4755, .size = 0, .mtime_sec = 0, .nlink = 1, .uid = 0, .gid = 0 }, &buf);
+    try std.testing.expectEqualStrings("-rwsr-xr-x", &buf);
+
+    formatMode(.{ .mode = linux.S.IFDIR | 0o3770, .size = 0, .mtime_sec = 0, .nlink = 1, .uid = 0, .gid = 0 }, &buf);
+    try std.testing.expectEqualStrings("drwxrws--T", &buf);
 }

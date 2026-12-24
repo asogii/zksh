@@ -31,15 +31,21 @@ pub fn nextBoundary(bytes: []const u8, pos: usize) usize {
 }
 
 pub fn codepointWidth(cp: u21) usize {
-    if (cp == 0 or cp < 0x20 or (cp >= 0x7F and cp < 0xA0)) return 0;
+    if (cp == 0 or cp < 0x20 or (cp >= 0x7F and cp < 0xA0) or cp == 0x00AD or cp == 0xFEFF) return 0;
 
     if ((cp >= 0x0300 and cp <= 0x036F) or
+        (cp >= 0x1160 and cp <= 0x11FF) or
         (cp >= 0x1AB0 and cp <= 0x1AFF) or
         (cp >= 0x1DC0 and cp <= 0x1DFF) or
         (cp >= 0x200B and cp <= 0x200F) or
+        (cp >= 0x202A and cp <= 0x202E) or
+        (cp >= 0x2060 and cp <= 0x206F) or
         (cp >= 0x20D0 and cp <= 0x20FF) or
+        (cp >= 0x3099 and cp <= 0x309A) or
         (cp >= 0xFE00 and cp <= 0xFE0F) or
-        (cp >= 0xFE20 and cp <= 0xFE2F))
+        (cp >= 0xFE20 and cp <= 0xFE2F) or
+        (cp >= 0x1F3FB and cp <= 0x1F3FF) or
+        (cp >= 0xE0100 and cp <= 0xE01EF))
     {
         return 0;
     }
@@ -81,4 +87,7 @@ test "utf8 display width and boundaries" {
     try std.testing.expectEqual(@as(usize, 1), nextBoundary(s, 0));
     try std.testing.expectEqual(@as(usize, 4), nextBoundary(s, 1));
     try std.testing.expectEqual(@as(usize, 1), prevBoundary(s, 4));
+    try std.testing.expectEqual(@as(usize, 0), codepointWidth(0x3099));
+    try std.testing.expectEqual(@as(usize, 0), codepointWidth(0x1F3FB));
+    try std.testing.expectEqual(@as(usize, 0), codepointWidth(0xFEFF));
 }

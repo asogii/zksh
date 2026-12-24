@@ -32,6 +32,27 @@ pub fn isErr(rc: usize) bool {
     return s < 0 and s >= -4095;
 }
 
+pub fn getErrno(rc: usize) linux.E {
+    if (!isErr(rc)) return .SUCCESS;
+    const s: isize = @bitCast(rc);
+    return @enumFromInt(@as(@typeInfo(linux.E).@"enum".tag_type, @intCast(-s)));
+}
+
+pub fn errnoMessage(err: linux.E) []const u8 {
+    return switch (err) {
+        .NOENT => "No such file or directory",
+        .ACCES => "Permission denied",
+        .PERM => "Operation not permitted",
+        .NOTDIR => "Not a directory",
+        .ISDIR => "Is a directory",
+        .LOOP => "Too many levels of symbolic links",
+        .NAMETOOLONG => "File name too long",
+        .IO => "Input/output error",
+        .NOEXEC => "Exec format error",
+        else => "Access error",
+    };
+}
+
 pub fn isEintr(rc: usize) bool {
     const s: isize = @bitCast(rc);
     return s == -@as(isize, @intFromEnum(linux.E.INTR));
@@ -103,6 +124,11 @@ pub const StatInfo = struct {
     }
 };
 
+pub const StatResult = union(enum) {
+    ok: StatInfo,
+    err: linux.E,
+};
+
 const ArmStat64 = extern struct {
     dev: u64,
     __pad0: [4]u8,
@@ -125,7 +151,7 @@ const ArmStat64 = extern struct {
     ino: u64,
 };
 
-pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
+pub fn statPathResult(path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
     const flags: u32 = if (follow_symlinks) 0 else linux.AT.SYMLINK_NOFOLLOW;
 
     if (!(builtin.cpu.arch == .arm and g_statx_enosys)) {
@@ -143,16 +169,16 @@ pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
         const rc = linux.statx(linux.AT.FDCWD, path_z, flags, mask, &stx);
         if (!isErr(rc)) {
             const mtime_sec: i64 = if (@hasField(@TypeOf(stx.mtime), "sec")) stx.mtime.sec else stx.mtime.tv_sec;
-            return .{
+            return .{ .ok = .{
                 .mode = stx.mode,
                 .size = @intCast(stx.size),
                 .mtime_sec = mtime_sec,
                 .nlink = stx.nlink,
                 .uid = stx.uid,
                 .gid = stx.gid,
-            };
+            } };
         }
-        if (builtin.cpu.arch != .arm or !isNosys(rc)) return null;
+        if (builtin.cpu.arch != .arm or !isNosys(rc)) return .{ .err = getErrno(rc) };
         g_statx_enosys = true;
     }
 
@@ -170,18 +196,25 @@ pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
             @intFromPtr(&st64),
             flags,
         );
-        if (isErr(rc64)) return null;
-        return .{
+        if (isErr(rc64)) return .{ .err = getErrno(rc64) };
+        return .{ .ok = .{
             .mode = st64.mode,
             .size = st64.size,
             .mtime_sec = st64.mtime,
             .nlink = st64.nlink,
             .uid = st64.uid,
             .gid = st64.gid,
-        };
+        } };
     }
 
-    return null;
+    return .{ .err = .NOSYS };
+}
+
+pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
+    return switch (statPathResult(path_z, follow_symlinks)) {
+        .ok => |st| st,
+        .err => null,
+    };
 }
 
 pub fn dirExists(path_z: [*:0]const u8) bool {
@@ -227,6 +260,28 @@ pub fn writeFile(path_z: [*:0]const u8, data: []const u8) bool {
         }
         if (rc == 0) return false;
         off += rc;
+    }
+    return true;
+}
+
+pub fn writeFileAtomic(gpa: std.mem.Allocator, path: []const u8, data: []const u8) bool {
+    const tmp_z = std.fmt.allocPrintSentinel(gpa, "{s}.{d}.tmp", .{ path, linux.getpid() }, 0) catch return false;
+    defer gpa.free(tmp_z);
+
+    if (!writeFile(tmp_z.ptr, data)) {
+        _ = linux.unlinkat(linux.AT.FDCWD, tmp_z.ptr, 0);
+        return false;
+    }
+
+    const path_z = gpa.dupeSentinel(u8, path, 0) catch {
+        _ = linux.unlinkat(linux.AT.FDCWD, tmp_z.ptr, 0);
+        return false;
+    };
+    defer gpa.free(path_z);
+
+    if (isErr(linux.renameat(linux.AT.FDCWD, tmp_z.ptr, linux.AT.FDCWD, path_z.ptr))) {
+        _ = linux.unlinkat(linux.AT.FDCWD, tmp_z.ptr, 0);
+        return false;
     }
     return true;
 }
@@ -395,3 +450,10 @@ pub const IdNameCache = struct {
         return null;
     }
 };
+
+test "getErrno maps negative syscall return" {
+    const enoent_rc: usize = @bitCast(-@as(isize, @intFromEnum(linux.E.NOENT)));
+    try std.testing.expect(isErr(enoent_rc));
+    try std.testing.expectEqual(linux.E.NOENT, getErrno(enoent_rc));
+    try std.testing.expectEqual(linux.E.SUCCESS, getErrno(0));
+}
