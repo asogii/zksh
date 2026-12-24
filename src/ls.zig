@@ -1,0 +1,550 @@
+const std = @import("std");
+const linux = std.os.linux;
+const sys = @import("sys.zig");
+const utf8 = @import("utf8.zig");
+const tz = @import("tz.zig");
+
+const ColorMode = enum { auto, always, never };
+
+const Options = struct {
+    all: bool = false,
+    almost_all: bool = false,
+    long: bool = false,
+    human: bool = false,
+    one_per_line: bool = false,
+    classify: bool = false,
+    reverse: bool = false,
+    sort_time: bool = false,
+    sort_size: bool = false,
+    color_mode: ColorMode = .auto,
+    width_override: ?usize = null,
+};
+
+const Entry = struct {
+    name: []u8,
+    st: sys.StatInfo,
+    has_stat: bool,
+    target_exists: bool,
+    link_target: ?[]u8,
+
+    fn deinit(self: *Entry, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        if (self.link_target) |t| gpa.free(t);
+    }
+};
+
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_koreader: bool, tz_env: ?[]const u8) u8 {
+    var opts = Options{};
+    if (is_koreader) {
+        opts.color_mode = .never;
+        opts.width_override = 0;
+    }
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(gpa);
+
+    var parse_flags = true;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (parse_flags and std.mem.eql(u8, arg, "--")) {
+            parse_flags = false;
+            continue;
+        }
+        if (parse_flags and arg.len > 1 and arg[0] == '-') {
+            if (arg[1] == '-') {
+                if (std.mem.eql(u8, arg, "--all")) {
+                    opts.all = true;
+                } else if (std.mem.eql(u8, arg, "--almost-all")) {
+                    opts.almost_all = true;
+                } else if (std.mem.eql(u8, arg, "--human-readable")) {
+                    opts.human = true;
+                } else if (std.mem.eql(u8, arg, "--classify")) {
+                    opts.classify = true;
+                } else if (std.mem.eql(u8, arg, "--color") or std.mem.eql(u8, arg, "--color=always")) {
+                    opts.color_mode = .always;
+                } else if (std.mem.eql(u8, arg, "--color=auto")) {
+                    opts.color_mode = .auto;
+                } else if (std.mem.eql(u8, arg, "--color=never")) {
+                    opts.color_mode = .never;
+                } else if (std.mem.startsWith(u8, arg, "--width=")) {
+                    opts.width_override = std.fmt.parseInt(usize, arg["--width=".len..], 10) catch 0;
+                }
+                continue;
+            }
+
+            var j: usize = 1;
+            while (j < arg.len) : (j += 1) {
+                switch (arg[j]) {
+                    'a' => opts.all = true,
+                    'A' => opts.almost_all = true,
+                    'l' => {
+                        opts.long = true;
+                        opts.one_per_line = false;
+                    },
+                    'h' => opts.human = true,
+                    '1' => {
+                        opts.one_per_line = true;
+                        opts.long = false;
+                    },
+                    'F' => opts.classify = true,
+                    'r' => opts.reverse = true,
+                    't' => {
+                        opts.sort_time = true;
+                        opts.sort_size = false;
+                    },
+                    'S' => {
+                        opts.sort_size = true;
+                        opts.sort_time = false;
+                    },
+                    'w' => {
+                        if (j + 1 < arg.len) {
+                            opts.width_override = std.fmt.parseInt(usize, arg[j + 1 ..], 10) catch 0;
+                            break;
+                        } else if (i + 1 < args.len) {
+                            i += 1;
+                            opts.width_override = std.fmt.parseInt(usize, args[i], 10) catch 0;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            continue;
+        }
+        paths.append(gpa, arg) catch return 1;
+    }
+
+    if (paths.items.len == 0) {
+        paths.append(gpa, ".") catch return 1;
+    }
+
+    const stdout_is_tty = std.Io.File.stdout().isTty(io) catch false;
+    const use_color = switch (opts.color_mode) {
+        .always => true,
+        .never => false,
+        .auto => stdout_is_tty and !is_koreader,
+    };
+
+    const term_width: usize = if (opts.width_override) |w|
+        w
+    else blk: {
+        const cols = sys.getWinsizeCols(sys.STDOUT);
+        break :blk if (cols > 0) cols else 80;
+    };
+
+    var id_cache = if (opts.long) sys.IdNameCache.init(gpa) else sys.IdNameCache{};
+    defer id_cache.deinit(gpa);
+
+    var tz_cache = if (opts.long) tz.TzCache.init(gpa, tz_env) else tz.TzCache{};
+    defer tz_cache.deinit(gpa);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    var file_entries: std.ArrayList(Entry) = .empty;
+    defer {
+        for (file_entries.items) |*e| e.deinit(gpa);
+        file_entries.deinit(gpa);
+    }
+
+    var dir_paths: std.ArrayList([]const u8) = .empty;
+    defer dir_paths.deinit(gpa);
+
+    var exit_code: u8 = 0;
+
+    for (paths.items) |p| {
+        const p_z = gpa.dupeSentinel(u8, p, 0) catch return 1;
+        defer gpa.free(p_z);
+
+        if (sys.statPath(p_z.ptr, true)) |st| {
+            if (st.isDir()) {
+                dir_paths.append(gpa, p) catch return 1;
+                continue;
+            }
+        }
+        if (sys.statPath(p_z.ptr, false)) |st| {
+            const entry = buildEntry(gpa, p, p_z, st, opts.long) catch return 1;
+            file_entries.append(gpa, entry) catch return 1;
+        } else {
+            var err_buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&err_buf, "ls: cannot access '{s}': No such file or directory\n", .{p}) catch "ls: error\n";
+            sys.writeAll(sys.STDERR, msg);
+            exit_code = 2;
+        }
+    }
+
+    const multi = paths.items.len > 1;
+    if (file_entries.items.len > 0) {
+        sortEntries(file_entries.items, opts);
+        renderEntries(gpa, &out, file_entries.items, opts, use_color, stdout_is_tty, term_width, &id_cache, &tz_cache) catch return 1;
+        if (dir_paths.items.len > 0) out.append(gpa, '\n') catch return 1;
+    }
+
+    for (dir_paths.items, 0..) |dir_path, idx| {
+        if (multi) {
+            if (idx > 0) out.append(gpa, '\n') catch return 1;
+            out.appendSlice(gpa, dir_path) catch return 1;
+            out.appendSlice(gpa, ":\n") catch return 1;
+        }
+        if (!listDir(gpa, io, &out, dir_path, opts, use_color, stdout_is_tty, term_width, &id_cache, &tz_cache)) {
+            exit_code = 2;
+        }
+    }
+
+    sys.writeAll(sys.STDOUT, out.items);
+    return exit_code;
+}
+
+fn listDir(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out: *std.ArrayList(u8),
+    dir_path: []const u8,
+    opts: Options,
+    use_color: bool,
+    stdout_is_tty: bool,
+    term_width: usize,
+    id_cache: *const sys.IdNameCache,
+    tz_cache: *const tz.TzCache,
+) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch {
+        var err_buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&err_buf, "ls: cannot open directory '{s}'\n", .{dir_path}) catch "ls: error\n";
+        sys.writeAll(sys.STDERR, msg);
+        return false;
+    };
+    defer dir.close(io);
+
+    var entries: std.ArrayList(Entry) = .empty;
+    defer {
+        for (entries.items) |*e| e.deinit(gpa);
+        entries.deinit(gpa);
+    }
+
+    const needs_stat = opts.long or opts.classify or opts.sort_time or opts.sort_size or use_color;
+
+    if (opts.all) {
+        appendDirEntry(gpa, &entries, dir_path, ".", needs_stat, opts.long) catch return false;
+        appendDirEntry(gpa, &entries, dir_path, "..", needs_stat, opts.long) catch return false;
+    }
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        const name = ent.name;
+        if (name.len > 0 and name[0] == '.') {
+            if (!opts.all and !opts.almost_all) continue;
+        }
+        appendDirEntry(gpa, &entries, dir_path, name, needs_stat, opts.long) catch return false;
+    }
+
+    sortEntries(entries.items, opts);
+    renderEntries(gpa, out, entries.items, opts, use_color, stdout_is_tty, term_width, id_cache, tz_cache) catch return false;
+    return true;
+}
+
+fn appendDirEntry(
+    gpa: std.mem.Allocator,
+    entries: *std.ArrayList(Entry),
+    dir_path: []const u8,
+    name: []const u8,
+    needs_stat: bool,
+    read_target: bool,
+) !void {
+    if (needs_stat) {
+        const full_z = try joinPathZ(gpa, dir_path, name);
+        defer gpa.free(full_z);
+        if (sys.statPath(full_z.ptr, false)) |st| {
+            try entries.append(gpa, try buildEntry(gpa, name, full_z, st, read_target));
+            return;
+        }
+    }
+    try entries.append(gpa, .{
+        .name = try gpa.dupe(u8, name),
+        .st = std.mem.zeroes(sys.StatInfo),
+        .has_stat = false,
+        .target_exists = true,
+        .link_target = null,
+    });
+}
+
+fn joinPathZ(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
+    const need_slash = dir.len > 0 and dir[dir.len - 1] != '/';
+    const len = dir.len + (if (need_slash) @as(usize, 1) else 0) + name.len;
+    const buf = try gpa.allocSentinel(u8, len, 0);
+    @memcpy(buf[0..dir.len], dir);
+    var pos = dir.len;
+    if (need_slash) {
+        buf[pos] = '/';
+        pos += 1;
+    }
+    @memcpy(buf[pos..][0..name.len], name);
+    return buf;
+}
+
+fn buildEntry(
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    full_z: [:0]const u8,
+    st: sys.StatInfo,
+    read_target: bool,
+) !Entry {
+    var target_exists = true;
+    var link_target: ?[]u8 = null;
+
+    if (st.isLnk()) {
+        target_exists = sys.statPath(full_z.ptr, true) != null;
+        if (read_target) {
+            var lbuf: [1024]u8 = undefined;
+            const rc = linux.readlink(full_z.ptr, &lbuf, lbuf.len);
+            if (!sys.isErr(rc) and rc > 0) {
+                link_target = try gpa.dupe(u8, lbuf[0..rc]);
+            }
+        }
+    }
+
+    return .{
+        .name = try gpa.dupe(u8, name),
+        .st = st,
+        .has_stat = true,
+        .target_exists = target_exists,
+        .link_target = link_target,
+    };
+}
+
+fn sortEntries(entries: []Entry, opts: Options) void {
+    const Ctx = struct { opts: Options };
+    std.mem.sort(Entry, entries, Ctx{ .opts = opts }, struct {
+        fn lessThan(ctx: Ctx, a: Entry, b: Entry) bool {
+            const ord: std.math.Order = if (ctx.opts.sort_time) blk: {
+                if (a.st.mtime_sec != b.st.mtime_sec) {
+                    break :blk if (a.st.mtime_sec > b.st.mtime_sec) .lt else .gt;
+                }
+                break :blk std.mem.order(u8, a.name, b.name);
+            } else if (ctx.opts.sort_size) blk: {
+                if (a.st.size != b.st.size) {
+                    break :blk if (a.st.size > b.st.size) .lt else .gt;
+                }
+                break :blk std.mem.order(u8, a.name, b.name);
+            } else std.mem.order(u8, a.name, b.name);
+
+            return if (ctx.opts.reverse) ord == .gt else ord == .lt;
+        }
+    }.lessThan);
+}
+
+fn renderEntries(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    entries: []const Entry,
+    opts: Options,
+    use_color: bool,
+    stdout_is_tty: bool,
+    term_width: usize,
+    id_cache: *const sys.IdNameCache,
+    tz_cache: *const tz.TzCache,
+) !void {
+    if (entries.len == 0) return;
+
+    if (opts.long) {
+        var max_nlink_w: usize = 1;
+        var max_size_w: usize = 1;
+        var num_buf: [32]u8 = undefined;
+
+        for (entries) |e| {
+            const nl = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.nlink}) catch "";
+            max_nlink_w = @max(max_nlink_w, nl.len);
+            const sz = formatSize(e.st.size, opts.human, &num_buf);
+            max_size_w = @max(max_size_w, sz.len);
+        }
+
+        for (entries) |e| {
+            var mode_buf: [10]u8 = undefined;
+            formatMode(e.st, &mode_buf);
+            try out.appendSlice(gpa, &mode_buf);
+            try out.append(gpa, ' ');
+
+            const nl = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.nlink}) catch "1";
+            try appendSpaces(gpa, out, max_nlink_w - nl.len);
+            try out.appendSlice(gpa, nl);
+            try out.append(gpa, ' ');
+
+            if (id_cache.uidName(e.st.uid)) |u| {
+                try out.appendSlice(gpa, u);
+            } else {
+                const u = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.uid}) catch "0";
+                try out.appendSlice(gpa, u);
+            }
+            try out.append(gpa, ' ');
+
+            if (id_cache.gidName(e.st.gid)) |g| {
+                try out.appendSlice(gpa, g);
+            } else {
+                const g = std.fmt.bufPrint(&num_buf, "{d}", .{e.st.gid}) catch "0";
+                try out.appendSlice(gpa, g);
+            }
+            try out.append(gpa, ' ');
+
+            const sz = formatSize(e.st.size, opts.human, &num_buf);
+            try appendSpaces(gpa, out, max_size_w - sz.len);
+            try out.appendSlice(gpa, sz);
+            try out.append(gpa, ' ');
+
+            const ts = formatTimestamp(e.st.mtime_sec, tz_cache, &num_buf);
+            try out.appendSlice(gpa, ts);
+            try out.append(gpa, ' ');
+
+            try appendColoredName(gpa, out, e, use_color, opts.classify);
+            if (e.link_target) |target| {
+                try out.appendSlice(gpa, " -> ");
+                try out.appendSlice(gpa, target);
+            }
+            try out.append(gpa, '\n');
+        }
+        return;
+    }
+
+    if (opts.one_per_line or (!stdout_is_tty and opts.width_override == null)) {
+        for (entries) |e| {
+            try appendColoredName(gpa, out, e, use_color, opts.classify);
+            try out.append(gpa, '\n');
+        }
+        return;
+    }
+
+    if (term_width == 0) {
+        for (entries, 0..) |e, idx| {
+            if (idx > 0) try out.appendSlice(gpa, "  ");
+            try appendColoredName(gpa, out, e, use_color, opts.classify);
+        }
+        try out.append(gpa, '\n');
+        return;
+    }
+
+    var max_w: usize = 0;
+    for (entries) |e| {
+        const suffix_w: usize = if (opts.classify and classifySuffix(e) != null) 1 else 0;
+        max_w = @max(max_w, utf8.displayWidth(e.name) + suffix_w);
+    }
+
+    const col_w = max_w + 2;
+    const cols = @max(@as(usize, 1), (term_width + 2) / col_w);
+    const rows = (entries.len + cols - 1) / cols;
+
+    var r: usize = 0;
+    while (r < rows) : (r += 1) {
+        var col: usize = 0;
+        while (col < cols) : (col += 1) {
+            const idx = col * rows + r;
+            if (idx >= entries.len) break;
+            const e = entries[idx];
+            try appendColoredName(gpa, out, e, use_color, opts.classify);
+            if (col + 1 < cols and (col + 1) * rows + r < entries.len) {
+                const suffix_w: usize = if (opts.classify and classifySuffix(e) != null) 1 else 0;
+                const w = utf8.displayWidth(e.name) + suffix_w;
+                try appendSpaces(gpa, out, col_w - w);
+            }
+        }
+        try out.append(gpa, '\n');
+    }
+}
+
+fn formatTimestamp(sec: i64, tz_cache: *const tz.TzCache, buf: *[32]u8) []const u8 {
+    const local_sec = sec + @as(i64, tz_cache.offsetFor(sec));
+    if (local_sec < 0) return "1970-01-01 00:00";
+    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(local_sec) };
+    const ed = es.getEpochDay();
+    const yd = ed.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(
+        buf,
+        "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}",
+        .{
+            yd.year,
+            md.month.numeric(),
+            @as(u32, md.day_index) + 1,
+            ds.getHoursIntoDay(),
+            ds.getMinutesIntoHour(),
+        },
+    ) catch "1970-01-01 00:00";
+}
+
+fn appendSpaces(gpa: std.mem.Allocator, out: *std.ArrayList(u8), count: usize) !void {
+    var k: usize = 0;
+    while (k < count) : (k += 1) try out.append(gpa, ' ');
+}
+
+fn classifySuffix(e: Entry) ?u8 {
+    if (!e.has_stat) return null;
+    if (e.st.isDir()) return '/';
+    if (e.st.isLnk()) return '@';
+    if (e.st.isFifo()) return '|';
+    if (e.st.isSock()) return '=';
+    if ((e.st.mode & 0o111) != 0) return '*';
+    return null;
+}
+
+fn appendColoredName(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    e: Entry,
+    use_color: bool,
+    classify: bool,
+) !void {
+    const color: ?[]const u8 = if (use_color and e.has_stat) blk: {
+        if (e.st.isDir()) break :blk "\x1b[1;34m";
+        if (e.st.isLnk()) break :blk if (e.target_exists) "\x1b[1;36m" else "\x1b[1;31m";
+        if (e.st.isFifo() or e.st.isChr() or e.st.isBlk()) break :blk "\x1b[1;33m";
+        if (e.st.isSock()) break :blk "\x1b[1;35m";
+        if ((e.st.mode & 0o111) != 0) break :blk "\x1b[1;32m";
+        if (isArchive(e.name)) break :blk "\x1b[1;31m";
+        break :blk null;
+    } else null;
+
+    if (color) |seq| try out.appendSlice(gpa, seq);
+    try out.appendSlice(gpa, e.name);
+    if (color != null) try out.appendSlice(gpa, "\x1b[0m");
+    if (classify) {
+        if (classifySuffix(e)) |ch| try out.append(gpa, ch);
+    }
+}
+
+fn isArchive(name: []const u8) bool {
+    const exts = [_][]const u8{ ".tar", ".gz", ".tgz", ".xz", ".bz2", ".zip", ".7z", ".zst" };
+    for (exts) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) return true;
+    }
+    return false;
+}
+
+fn formatMode(st: sys.StatInfo, buf: *[10]u8) void {
+    const m = st.mode;
+    buf[0] = if (st.isDir()) 'd' else if (st.isLnk()) 'l' else if (st.isChr()) 'c' else if (st.isBlk()) 'b' else if (st.isFifo()) 'p' else if (st.isSock()) 's' else '-';
+    buf[1] = if ((m & 0o400) != 0) 'r' else '-';
+    buf[2] = if ((m & 0o200) != 0) 'w' else '-';
+    buf[3] = if ((m & 0o100) != 0) 'x' else '-';
+    buf[4] = if ((m & 0o040) != 0) 'r' else '-';
+    buf[5] = if ((m & 0o020) != 0) 'w' else '-';
+    buf[6] = if ((m & 0o010) != 0) 'x' else '-';
+    buf[7] = if ((m & 0o004) != 0) 'r' else '-';
+    buf[8] = if ((m & 0o002) != 0) 'w' else '-';
+    buf[9] = if ((m & 0o001) != 0) 'x' else '-';
+}
+
+fn formatSize(size: i64, human: bool, buf: *[32]u8) []const u8 {
+    if (!human or size < 1024) {
+        return std.fmt.bufPrint(buf, "{d}", .{size}) catch "0";
+    }
+    const units = [_]u8{ 'K', 'M', 'G', 'T' };
+    var val: f64 = @floatFromInt(size);
+    var u_idx: usize = 0;
+    while (val >= 1024.0 * 1024.0 and u_idx + 1 < units.len) {
+        val /= 1024.0;
+        u_idx += 1;
+    }
+    val /= 1024.0;
+    if (val < 10.0) {
+        return std.fmt.bufPrint(buf, "{d:.1}{c}", .{ val, units[u_idx] }) catch "0";
+    }
+    return std.fmt.bufPrint(buf, "{d:.0}{c}", .{ val, units[u_idx] }) catch "0";
+}

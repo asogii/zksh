@@ -1,0 +1,354 @@
+const std = @import("std");
+const linux = std.os.linux;
+const builtin = @import("builtin");
+
+pub const STDIN: linux.fd_t = 0;
+pub const STDOUT: linux.fd_t = 1;
+pub const STDERR: linux.fd_t = 2;
+
+var g_terminated: std.atomic.Value(bool) = .init(false);
+
+fn handleTerminate(_: linux.SIG) callconv(.c) void {
+    g_terminated.store(true, .release);
+}
+
+pub fn isTerminated() bool {
+    return g_terminated.load(.acquire);
+}
+
+pub fn installTerminateHandlers() void {
+    const act: linux.Sigaction = .{
+        .handler = .{ .handler = handleTerminate },
+        .mask = std.mem.zeroes(linux.sigset_t),
+        .flags = 0, // 不设 SA_RESTART，确保 SIGHUP/SIGTERM 能打断阻塞的 read()
+    };
+    std.posix.sigaction(.HUP, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+}
+
+pub fn isErr(rc: usize) bool {
+    const s: isize = @bitCast(rc);
+    return s < 0 and s >= -4095;
+}
+
+pub fn isEintr(rc: usize) bool {
+    const s: isize = @bitCast(rc);
+    return s == -@as(isize, @intFromEnum(linux.E.INTR));
+}
+
+pub fn writeAll(fd: linux.fd_t, data: []const u8) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (isErr(rc)) {
+            if (isEintr(rc)) continue;
+            return;
+        }
+        if (rc == 0) return;
+        off += rc;
+    }
+}
+
+pub fn readByte(fd: linux.fd_t) ?u8 {
+    var b: [1]u8 = undefined;
+    while (true) {
+        if (isTerminated()) return null;
+        const rc = linux.read(fd, &b, 1);
+        if (isErr(rc)) {
+            if (isEintr(rc)) {
+                if (isTerminated()) return null;
+                continue;
+            }
+            return null;
+        }
+        if (rc == 0) return null;
+        return b[0];
+    }
+}
+
+pub const StatInfo = struct {
+    mode: u32,
+    size: i64,
+    mtime_sec: i64,
+    nlink: u64,
+    uid: u32,
+    gid: u32,
+
+    pub fn isDir(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFDIR;
+    }
+    pub fn isLnk(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFLNK;
+    }
+    pub fn isReg(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFREG;
+    }
+    pub fn isFifo(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFIFO;
+    }
+    pub fn isSock(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFSOCK;
+    }
+    pub fn isChr(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFCHR;
+    }
+    pub fn isBlk(self: StatInfo) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFBLK;
+    }
+};
+
+fn isNosys(rc: usize) bool {
+    const s: isize = @bitCast(rc);
+    return s == -@as(isize, @intFromEnum(linux.E.NOSYS));
+}
+
+const ArmStat64 = extern struct {
+    dev: u64,
+    __pad0: [4]u8,
+    __st_ino: u32,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    rdev: u64,
+    __pad3: [4]u8,
+    size: i64,
+    blksize: u32,
+    blocks: u64,
+    atime: i32,
+    atime_nsec: u32,
+    mtime: i32,
+    mtime_nsec: u32,
+    ctime: i32,
+    ctime_nsec: u32,
+    ino: u64,
+};
+
+pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
+    const flags: u32 = if (follow_symlinks) 0 else linux.AT.SYMLINK_NOFOLLOW;
+    const mask: linux.STATX = .{
+        .TYPE = true,
+        .MODE = true,
+        .NLINK = true,
+        .UID = true,
+        .GID = true,
+        .MTIME = true,
+        .SIZE = true,
+    };
+
+    var stx: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, path_z, flags, mask, &stx);
+    if (!isErr(rc)) {
+        const mtime_sec: i64 = if (@hasField(@TypeOf(stx.mtime), "sec")) stx.mtime.sec else stx.mtime.tv_sec;
+        return .{
+            .mode = stx.mode,
+            .size = @intCast(stx.size),
+            .mtime_sec = mtime_sec,
+            .nlink = stx.nlink,
+            .uid = stx.uid,
+            .gid = stx.gid,
+        };
+    }
+
+    if (builtin.cpu.arch == .arm and isNosys(rc)) {
+        comptime {
+            std.debug.assert(@sizeOf(ArmStat64) == 104);
+            std.debug.assert(@offsetOf(ArmStat64, "size") == 48);
+            std.debug.assert(@offsetOf(ArmStat64, "mtime") == 80);
+        }
+        var st64: ArmStat64 = undefined;
+        const rc64 = linux.syscall4(
+            .fstatat64,
+            @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))),
+            @intFromPtr(path_z),
+            @intFromPtr(&st64),
+            flags,
+        );
+        if (isErr(rc64)) return null;
+        return .{
+            .mode = st64.mode,
+            .size = st64.size,
+            .mtime_sec = st64.mtime,
+            .nlink = st64.nlink,
+            .uid = st64.uid,
+            .gid = st64.gid,
+        };
+    }
+
+    return null;
+}
+
+pub fn dirExists(path_z: [*:0]const u8) bool {
+    const st = statPath(path_z, true) orelse return false;
+    return st.isDir();
+}
+
+pub fn readFileAlloc(gpa: std.mem.Allocator, path_z: [*:0]const u8, max_bytes: usize) ?[]u8 {
+    const fd_rc = linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    if (isErr(fd_rc)) return null;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    var buf: [4096]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const want = @min(buf.len, max_bytes - out.items.len);
+        const rc = linux.read(fd, &buf, want);
+        if (isErr(rc)) {
+            if (isEintr(rc)) continue;
+            return null;
+        }
+        if (rc == 0) break;
+        out.appendSlice(gpa, buf[0..rc]) catch return null;
+    }
+    return out.toOwnedSlice(gpa) catch null;
+}
+
+pub fn writeFile(path_z: [*:0]const u8, data: []const u8) bool {
+    const fd_rc = linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (isErr(fd_rc)) return false;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    writeAll(fd, data);
+    return true;
+}
+
+pub fn mkdirP(gpa: std.mem.Allocator, path: []const u8) void {
+    if (path.len == 0) return;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    var i: usize = 0;
+    if (path[0] == '/') {
+        buf.append(gpa, '/') catch return;
+        i = 1;
+    }
+    while (i < path.len) {
+        const next_slash = std.mem.indexOfScalarPos(u8, path, i, '/') orelse path.len;
+        const seg = path[i..next_slash];
+        if (seg.len > 0) {
+            if (buf.items.len > 0 and buf.items[buf.items.len - 1] != '/') {
+                buf.append(gpa, '/') catch return;
+            }
+            buf.appendSlice(gpa, seg) catch return;
+            const z = gpa.dupeSentinel(u8, buf.items, 0) catch return;
+            defer gpa.free(z);
+            _ = linux.mkdir(z.ptr, 0o755);
+        }
+        i = next_slash + 1;
+    }
+}
+
+pub fn setSignalIgnore(sig: linux.SIG) void {
+    const act: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.IGN },
+        .mask = std.mem.zeroes(linux.sigset_t),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &act, null);
+}
+
+pub fn setSignalDefault(sig: linux.SIG) void {
+    const act: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.DFL },
+        .mask = std.mem.zeroes(linux.sigset_t),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &act, null);
+}
+
+pub fn getWinsizeCols(fd: linux.fd_t) usize {
+    var ws: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
+    const rc = linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&ws));
+    if (!isErr(rc) and ws.col > 0) return ws.col;
+    return 0;
+}
+
+pub const TtyGuard = struct {
+    original: ?linux.termios = null,
+    cooked_no_susp: ?linux.termios = null,
+
+    pub fn init() TtyGuard {
+        const orig = std.posix.tcgetattr(STDIN) catch return .{};
+        var cooked = orig;
+        cooked.cc[@intFromEnum(linux.V.SUSP)] = 0;
+        std.posix.tcsetattr(STDIN, .NOW, cooked) catch {};
+        return .{
+            .original = orig,
+            .cooked_no_susp = cooked,
+        };
+    }
+
+    pub fn enterRaw(self: *const TtyGuard) void {
+        var raw = self.cooked_no_susp orelse return;
+        raw.iflag.BRKINT = false;
+        raw.iflag.ICRNL = false;
+        raw.iflag.INPCK = false;
+        raw.iflag.ISTRIP = false;
+        raw.iflag.IXON = false;
+        raw.oflag.OPOST = false;
+        raw.cflag.CSIZE = .CS8;
+        raw.lflag.ECHO = false;
+        raw.lflag.ICANON = false;
+        raw.lflag.IEXTEN = false;
+        raw.lflag.ISIG = false;
+        raw.cc[@intFromEnum(linux.V.MIN)] = 1;
+        raw.cc[@intFromEnum(linux.V.TIME)] = 0;
+        std.posix.tcsetattr(STDIN, .NOW, raw) catch {};
+    }
+
+    pub fn exitRaw(self: *const TtyGuard) void {
+        if (self.cooked_no_susp) |cooked| {
+            std.posix.tcsetattr(STDIN, .NOW, cooked) catch {};
+        }
+    }
+
+    pub fn deinit(self: *const TtyGuard) void {
+        if (self.original) |orig| {
+            std.posix.tcsetattr(STDIN, .NOW, orig) catch {};
+        }
+    }
+};
+
+pub const IdNameCache = struct {
+    passwd_raw: ?[]u8 = null,
+    group_raw: ?[]u8 = null,
+
+    pub fn init(gpa: std.mem.Allocator) IdNameCache {
+        return .{
+            .passwd_raw = readFileAlloc(gpa, "/etc/passwd", 64 * 1024),
+            .group_raw = readFileAlloc(gpa, "/etc/group", 64 * 1024),
+        };
+    }
+
+    pub fn deinit(self: *IdNameCache, gpa: std.mem.Allocator) void {
+        if (self.passwd_raw) |b| gpa.free(b);
+        if (self.group_raw) |b| gpa.free(b);
+    }
+
+    pub fn uidName(self: *const IdNameCache, uid: u32) ?[]const u8 {
+        const raw = self.passwd_raw orelse return null;
+        return lookupEtcId(raw, uid);
+    }
+
+    pub fn gidName(self: *const IdNameCache, gid: u32) ?[]const u8 {
+        const raw = self.group_raw orelse return null;
+        return lookupEtcId(raw, gid);
+    }
+
+    fn lookupEtcId(raw: []const u8, target_id: u32) ?[]const u8 {
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#') continue;
+            var cols = std.mem.splitScalar(u8, line, ':');
+            const name = cols.next() orelse continue;
+            _ = cols.next() orelse continue; // passwd/x
+            const id_str = cols.next() orelse continue;
+            const parsed = std.fmt.parseInt(u32, id_str, 10) catch continue;
+            if (parsed == target_id) return name;
+        }
+        return null;
+    }
+};

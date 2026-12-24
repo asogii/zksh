@@ -1,0 +1,7 @@
+.{
+    .name = .zksh,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .fingerprint = 0x263f787ae8ac1e3d,
+}
