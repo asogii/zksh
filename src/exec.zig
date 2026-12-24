@@ -5,6 +5,7 @@ const ls = @import("ls.zig");
 
 pub const FALLBACK_SHELL = "/bin/sh";
 pub const EnvMap = std.process.Environ.Map;
+const MAX_INJECT_BYTES = 1024 * 1024;
 
 pub const Alias = struct {
     name: []u8,
@@ -14,6 +15,7 @@ pub const Alias = struct {
 pub const ShellState = struct {
     previous_dir: ?[]u8 = null,
     cached_commands: std.ArrayList([]u8) = .empty,
+    commands_dirty: bool = true,
     aliases: std.ArrayList(Alias) = .empty,
     is_koreader: bool = false,
     last_status: u8 = 0,
@@ -27,13 +29,11 @@ pub const ShellState = struct {
         else |_|
             "/mnt/us/home/.local/bin/zksh";
 
-        var st = ShellState{
+        return .{
             .is_koreader = is_koreader,
             .exe_path = try gpa.dupe(u8, exe_slice),
             .env_map = env_map,
         };
-        try st.rehash(gpa, io);
-        return st;
     }
 
     pub fn deinit(self: *ShellState, gpa: std.mem.Allocator) void {
@@ -98,7 +98,9 @@ pub const ShellState = struct {
 
         const builtins = [_][]const u8{ "alias", "cd", "exit", "export", "ls", "quit", "rehash", "unalias", "unset" };
         for (builtins) |b| {
-            try self.cached_commands.append(gpa, try gpa.dupe(u8, b));
+            const copy = try gpa.dupe(u8, b);
+            errdefer gpa.free(copy);
+            try self.cached_commands.append(gpa, copy);
         }
 
         if (self.env_map.get("PATH")) |raw_path| {
@@ -116,7 +118,11 @@ pub const ShellState = struct {
 
                     if (sys.statPath(full_z.ptr, true)) |st| {
                         if (st.isReg() and (st.mode & 0o111) != 0) {
-                            self.cached_commands.append(gpa, try gpa.dupe(u8, ent.name)) catch continue;
+                            const copy = gpa.dupe(u8, ent.name) catch continue;
+                            self.cached_commands.append(gpa, copy) catch {
+                                gpa.free(copy);
+                                continue;
+                            };
                         }
                     }
                 }
@@ -142,6 +148,7 @@ pub const ShellState = struct {
             }
             self.cached_commands.items.len = w;
         }
+        self.commands_dirty = false;
     }
 };
 
@@ -304,10 +311,12 @@ pub fn parseInject(line: []const u8) ?InjectSpec {
     var it = std.mem.tokenizeAny(u8, right, " \t");
     const row_s = it.next() orelse return .{ .cmd = left, .row = 1, .col = null };
     const row = std.fmt.parseInt(usize, row_s, 10) catch return null;
-    const col: ?usize = if (it.next()) |col_s|
-        std.fmt.parseInt(usize, col_s, 10) catch return null
-    else
-        null;
+    if (row == 0) return null;
+    const col: ?usize = if (it.next()) |col_s| blk: {
+        const c = std.fmt.parseInt(usize, col_s, 10) catch return null;
+        if (c == 0) return null;
+        break :blk c;
+    } else null;
     if (it.next() != null) return null;
     return .{ .cmd = left, .row = row, .col = col };
 }
@@ -355,6 +364,11 @@ pub fn stripAnsiAndControl(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?[]u8 {
+    if (spec.row == 0) return null;
+    if (spec.col) |c| {
+        if (c == 0) return null;
+    }
+
     const expanded_cmd = expandAliases(gpa, state, spec.cmd) catch null;
     defer if (expanded_cmd) |e| gpa.free(e);
     const cmd_to_run = expanded_cmd orelse spec.cmd;
@@ -399,14 +413,20 @@ pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?
     defer raw.deinit(gpa);
 
     var buf: [2048]u8 = undefined;
-    while (true) {
-        const rc = linux.read(fds[0], &buf, buf.len);
+    var newlines_seen: usize = 0;
+    while (raw.items.len < MAX_INJECT_BYTES and newlines_seen < spec.row) {
+        const want = @min(buf.len, MAX_INJECT_BYTES - raw.items.len);
+        const rc = linux.read(fds[0], &buf, want);
         if (sys.isErr(rc)) {
             if (sys.isEintr(rc)) continue;
             break;
         }
         if (rc == 0) break;
-        raw.appendSlice(gpa, buf[0..rc]) catch break;
+        const chunk = buf[0..rc];
+        raw.appendSlice(gpa, chunk) catch break;
+        for (chunk) |ch| {
+            if (ch == '\n') newlines_seen += 1;
+        }
     }
     _ = linux.close(fds[0]);
 
@@ -415,14 +435,12 @@ pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?
     const cleaned = stripAnsiAndControl(gpa, raw.items) catch return null;
     defer gpa.free(cleaned);
 
-    if (spec.row == 0) return null;
     var line_it = std.mem.splitScalar(u8, cleaned, '\n');
     var cur_row: usize = 0;
     while (line_it.next()) |line| {
         cur_row += 1;
         if (cur_row == spec.row) {
             if (spec.col) |target_col| {
-                if (target_col == 0) return null;
                 var col_it = std.mem.tokenizeAny(u8, line, " \t");
                 var cur_col: usize = 0;
                 while (col_it.next()) |tok| {
@@ -746,11 +764,11 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []c
         return false;
     }
     if (std.mem.eql(u8, cmd, "export")) {
-        state.last_status = runExport(gpa, io, state, words.items[1..]);
+        state.last_status = runExport(gpa, state, words.items[1..]);
         return false;
     }
     if (std.mem.eql(u8, cmd, "unset")) {
-        state.last_status = runUnset(gpa, io, state, words.items[1..]);
+        state.last_status = runUnset(state, words.items[1..]);
         return false;
     }
     if (std.mem.eql(u8, cmd, "ls")) {
@@ -858,7 +876,7 @@ fn runUnalias(gpa: std.mem.Allocator, state: *ShellState, args: []const []u8) u8
     return ret;
 }
 
-fn runExport(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []const []u8) u8 {
+fn runExport(gpa: std.mem.Allocator, state: *ShellState, args: []const []u8) u8 {
     if (args.len == 0) {
         var keys: std.ArrayList([]const u8) = .empty;
         defer keys.deinit(gpa);
@@ -888,7 +906,6 @@ fn runExport(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []con
     }
 
     var ret: u8 = 0;
-    var path_changed = false;
     for (args) |arg| {
         if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
             const key = arg[0..eq];
@@ -904,7 +921,7 @@ fn runExport(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []con
                 ret = 1;
                 continue;
             };
-            if (std.mem.eql(u8, key, "PATH")) path_changed = true;
+            if (std.mem.eql(u8, key, "PATH")) state.commands_dirty = true;
         } else if (!isValidIdentifier(arg)) {
             var err_buf: [256]u8 = undefined;
             const msg = std.fmt.bufPrint(&err_buf, "zksh: export: '{s}': not a valid identifier\n", .{arg}) catch "zksh: export: invalid identifier\n";
@@ -912,13 +929,11 @@ fn runExport(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []con
             ret = 1;
         }
     }
-    if (path_changed) state.rehash(gpa, io) catch {};
     return ret;
 }
 
-fn runUnset(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []const []u8) u8 {
+fn runUnset(state: *ShellState, args: []const []u8) u8 {
     var ret: u8 = 0;
-    var path_changed = false;
     for (args) |arg| {
         if (!isValidIdentifier(arg)) {
             var err_buf: [256]u8 = undefined;
@@ -928,9 +943,8 @@ fn runUnset(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, args: []cons
             continue;
         }
         removeEnvKey(state.env_map, arg);
-        if (std.mem.eql(u8, arg, "PATH")) path_changed = true;
+        if (std.mem.eql(u8, arg, "PATH")) state.commands_dirty = true;
     }
-    if (path_changed) state.rehash(gpa, io) catch {};
     return ret;
 }
 
@@ -938,18 +952,15 @@ fn runCd(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, arg: ?[]const u
     var cwd_buf: [4096]u8 = undefined;
     const old_cwd: ?[]const u8 = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| null;
 
-    const target: []const u8 = if (arg) |a| blk: {
-        if (std.mem.eql(u8, a, "-")) {
-            if (state.previous_dir) |prev| {
-                sys.writeAll(sys.STDOUT, prev);
-                sys.writeAll(sys.STDOUT, "\n");
-                break :blk prev;
-            }
-            sys.writeAll(sys.STDERR, "cd: no previous directory\n");
-            return 1;
-        }
-        break :blk a;
-    } else state.env_map.get("HOME") orelse "/mnt/us/home";
+    const is_dash = if (arg) |a| std.mem.eql(u8, a, "-") else false;
+    const target: []const u8 = if (is_dash) blk: {
+        if (state.previous_dir) |prev| break :blk prev;
+        sys.writeAll(sys.STDERR, "cd: no previous directory\n");
+        return 1;
+    } else if (arg) |a|
+        a
+    else
+        state.env_map.get("HOME") orelse "/mnt/us/home";
 
     const target_z = gpa.dupeSentinel(u8, target, 0) catch return 1;
     defer gpa.free(target_z);
@@ -959,6 +970,11 @@ fn runCd(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, arg: ?[]const u
         const msg = std.fmt.bufPrint(&err_buf, "cd: cannot change directory to '{s}'\n", .{target}) catch "cd failed\n";
         sys.writeAll(sys.STDERR, msg);
         return 1;
+    }
+
+    if (is_dash) {
+        sys.writeAll(sys.STDOUT, target);
+        sys.writeAll(sys.STDOUT, "\n");
     }
 
     if (old_cwd) |old| {
@@ -1238,4 +1254,7 @@ test "parseInject syntax" {
     const s2 = parseInject("pwd |>").?;
     try std.testing.expectEqual(@as(usize, 1), s2.row);
     try std.testing.expectEqual(@as(?usize, null), s2.col);
+
+    try std.testing.expectEqual(@as(?InjectSpec, null), parseInject("ls |> 0"));
+    try std.testing.expectEqual(@as(?InjectSpec, null), parseInject("ls |> 1 0"));
 }

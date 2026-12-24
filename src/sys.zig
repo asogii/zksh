@@ -7,6 +7,7 @@ pub const STDOUT: linux.fd_t = 1;
 pub const STDERR: linux.fd_t = 2;
 
 var g_terminated: std.atomic.Value(bool) = .init(false);
+var g_statx_enosys: bool = false;
 
 fn handleTerminate(_: linux.SIG) callconv(.c) void {
     g_terminated.store(true, .release);
@@ -126,31 +127,36 @@ const ArmStat64 = extern struct {
 
 pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
     const flags: u32 = if (follow_symlinks) 0 else linux.AT.SYMLINK_NOFOLLOW;
-    const mask: linux.STATX = .{
-        .TYPE = true,
-        .MODE = true,
-        .NLINK = true,
-        .UID = true,
-        .GID = true,
-        .MTIME = true,
-        .SIZE = true,
-    };
 
-    var stx: linux.Statx = undefined;
-    const rc = linux.statx(linux.AT.FDCWD, path_z, flags, mask, &stx);
-    if (!isErr(rc)) {
-        const mtime_sec: i64 = if (@hasField(@TypeOf(stx.mtime), "sec")) stx.mtime.sec else stx.mtime.tv_sec;
-        return .{
-            .mode = stx.mode,
-            .size = @intCast(stx.size),
-            .mtime_sec = mtime_sec,
-            .nlink = stx.nlink,
-            .uid = stx.uid,
-            .gid = stx.gid,
+    if (!(builtin.cpu.arch == .arm and g_statx_enosys)) {
+        const mask: linux.STATX = .{
+            .TYPE = true,
+            .MODE = true,
+            .NLINK = true,
+            .UID = true,
+            .GID = true,
+            .MTIME = true,
+            .SIZE = true,
         };
+
+        var stx: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, path_z, flags, mask, &stx);
+        if (!isErr(rc)) {
+            const mtime_sec: i64 = if (@hasField(@TypeOf(stx.mtime), "sec")) stx.mtime.sec else stx.mtime.tv_sec;
+            return .{
+                .mode = stx.mode,
+                .size = @intCast(stx.size),
+                .mtime_sec = mtime_sec,
+                .nlink = stx.nlink,
+                .uid = stx.uid,
+                .gid = stx.gid,
+            };
+        }
+        if (builtin.cpu.arch != .arm or !isNosys(rc)) return null;
+        g_statx_enosys = true;
     }
 
-    if (builtin.cpu.arch == .arm and isNosys(rc)) {
+    if (builtin.cpu.arch == .arm) {
         comptime {
             std.debug.assert(@sizeOf(ArmStat64) == 104);
             std.debug.assert(@offsetOf(ArmStat64, "size") == 48);
@@ -190,7 +196,7 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path_z: [*:0]const u8, max_bytes: u
     defer _ = linux.close(fd);
 
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
+    defer out.deinit(gpa);
 
     var buf: [4096]u8 = undefined;
     while (out.items.len < max_bytes) {
@@ -211,7 +217,17 @@ pub fn writeFile(path_z: [*:0]const u8, data: []const u8) bool {
     if (isErr(fd_rc)) return false;
     const fd: linux.fd_t = @intCast(fd_rc);
     defer _ = linux.close(fd);
-    writeAll(fd, data);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (isErr(rc)) {
+            if (isEintr(rc)) continue;
+            return false;
+        }
+        if (rc == 0) return false;
+        off += rc;
+    }
     return true;
 }
 
@@ -326,6 +342,10 @@ pub const TtyGuard = struct {
 pub const IdNameCache = struct {
     passwd_raw: ?[]u8 = null,
     group_raw: ?[]u8 = null,
+    last_uid: ?u32 = null,
+    last_uid_name: ?[]const u8 = null,
+    last_gid: ?u32 = null,
+    last_gid_name: ?[]const u8 = null,
 
     pub fn init(gpa: std.mem.Allocator) IdNameCache {
         return .{
@@ -339,14 +359,26 @@ pub const IdNameCache = struct {
         if (self.group_raw) |b| gpa.free(b);
     }
 
-    pub fn uidName(self: *const IdNameCache, uid: u32) ?[]const u8 {
+    pub fn uidName(self: *IdNameCache, uid: u32) ?[]const u8 {
+        if (self.last_uid) |cached| {
+            if (cached == uid) return self.last_uid_name;
+        }
         const raw = self.passwd_raw orelse return null;
-        return lookupEtcId(raw, uid);
+        const name = lookupEtcId(raw, uid);
+        self.last_uid = uid;
+        self.last_uid_name = name;
+        return name;
     }
 
-    pub fn gidName(self: *const IdNameCache, gid: u32) ?[]const u8 {
+    pub fn gidName(self: *IdNameCache, gid: u32) ?[]const u8 {
+        if (self.last_gid) |cached| {
+            if (cached == gid) return self.last_gid_name;
+        }
         const raw = self.group_raw orelse return null;
-        return lookupEtcId(raw, gid);
+        const name = lookupEtcId(raw, gid);
+        self.last_gid = gid;
+        self.last_gid_name = name;
+        return name;
     }
 
     fn lookupEtcId(raw: []const u8, target_id: u32) ?[]const u8 {

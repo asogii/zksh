@@ -109,7 +109,7 @@ pub fn readline(
     gpa: std.mem.Allocator,
     io: std.Io,
     tty: *const sys.TtyGuard,
-    state: *const exec.ShellState,
+    state: *exec.ShellState,
     history: *History,
     prompt_styled: []const u8,
     prompt_cells: usize,
@@ -298,6 +298,13 @@ fn readBracketedPaste(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), cursor: *
         }
     }
 
+    while (pasted.items.len > 0) {
+        const last_start = utf8.prevBoundary(pasted.items, pasted.items.len);
+        const seq_len = std.unicode.utf8ByteSequenceLength(pasted.items[last_start]) catch break;
+        if (last_start + seq_len <= pasted.items.len) break;
+        pasted.items.len = last_start;
+    }
+
     if (pasted.items.len > 0) {
         buf.insertSlice(gpa, cursor.*, pasted.items) catch return true;
         cursor.* += pasted.items.len;
@@ -350,7 +357,7 @@ fn handleEscape(
                 while (true) {
                     const ch = sys.readByte(sys.STDIN) orelse return .normal;
                     if (ch >= '0' and ch <= '9') {
-                        if (!has_semi) param = param *| 10 + (ch - '0');
+                        if (!has_semi) param = (param *| 10) +| (ch - '0');
                         continue;
                     }
                     if (ch == ';') {
@@ -390,7 +397,7 @@ fn handleEscape(
 fn handleTab(
     gpa: std.mem.Allocator,
     io: std.Io,
-    state: *const exec.ShellState,
+    state: *exec.ShellState,
     buf: *std.ArrayList(u8),
     cursor: *usize,
     prev_drawn: *usize,
@@ -415,14 +422,25 @@ fn handleTab(
     }
 
     if (complete_cmd) {
+        if (state.commands_dirty) {
+            state.rehash(gpa, io) catch {};
+        }
         for (state.cached_commands.items) |cmd| {
             if (std.mem.startsWith(u8, cmd, prefix)) {
-                matches.append(gpa, gpa.dupe(u8, cmd) catch continue) catch continue;
+                const copy = gpa.dupe(u8, cmd) catch continue;
+                matches.append(gpa, copy) catch {
+                    gpa.free(copy);
+                    continue;
+                };
             }
         }
         for (state.aliases.items) |al| {
             if (std.mem.startsWith(u8, al.name, prefix)) {
-                matches.append(gpa, gpa.dupe(u8, al.name) catch continue) catch continue;
+                const copy = gpa.dupe(u8, al.name) catch continue;
+                matches.append(gpa, copy) catch {
+                    gpa.free(copy);
+                    continue;
+                };
             }
         }
     } else {
@@ -524,6 +542,7 @@ fn collectPathMatches(
 
         const is_dir = blk: {
             if (ent.kind == .directory) break :blk true;
+            if (ent.kind == .file) break :blk false;
             const full_z = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ open_path, ent.name }, 0) catch break :blk false;
             defer gpa.free(full_z);
             break :blk sys.dirExists(full_z.ptr);

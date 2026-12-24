@@ -37,7 +37,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
     var opts = Options{};
     if (is_koreader) {
         opts.color_mode = .never;
-        opts.width_override = 0;
     }
 
     var paths: std.ArrayList([]const u8) = .empty;
@@ -119,6 +118,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
     }
 
     const stdout_is_tty = std.Io.File.stdout().isTty(io) catch false;
+    if (is_koreader and stdout_is_tty and opts.width_override == null) {
+        opts.width_override = 0;
+    }
+
     const use_color = switch (opts.color_mode) {
         .always => true,
         .never => false,
@@ -156,6 +159,16 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, is_kore
         const p_z = gpa.dupeSentinel(u8, p, 0) catch return 1;
         defer gpa.free(p_z);
 
+        const trailing_slash = p.len > 0 and p[p.len - 1] == '/';
+        if ((opts.long or opts.classify) and !trailing_slash) {
+            if (sys.statPath(p_z.ptr, false)) |lst| {
+                if (lst.isLnk()) {
+                    const entry = buildEntry(gpa, p, p_z, lst, opts.long) catch return 1;
+                    file_entries.append(gpa, entry) catch return 1;
+                    continue;
+                }
+            }
+        }
         if (sys.statPath(p_z.ptr, true)) |st| {
             if (st.isDir()) {
                 dir_paths.append(gpa, p) catch return 1;
@@ -204,7 +217,7 @@ fn listDir(
     use_color: bool,
     stdout_is_tty: bool,
     term_width: usize,
-    id_cache: *const sys.IdNameCache,
+    id_cache: *sys.IdNameCache,
     tz_cache: *const tz.TzCache,
 ) bool {
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch {
@@ -294,7 +307,7 @@ fn buildEntry(
     if (st.isLnk()) {
         target_exists = sys.statPath(full_z.ptr, true) != null;
         if (read_target) {
-            var lbuf: [1024]u8 = undefined;
+            var lbuf: [4096]u8 = undefined;
             const rc = linux.readlink(full_z.ptr, &lbuf, lbuf.len);
             if (!sys.isErr(rc) and rc > 0) {
                 link_target = try gpa.dupe(u8, lbuf[0..rc]);
@@ -340,7 +353,7 @@ fn renderEntries(
     use_color: bool,
     stdout_is_tty: bool,
     term_width: usize,
-    id_cache: *const sys.IdNameCache,
+    id_cache: *sys.IdNameCache,
     tz_cache: *const tz.TzCache,
 ) !void {
     if (entries.len == 0) return;

@@ -95,7 +95,12 @@ pub fn main(init: std.process.Init) !void {
         if (env_map.get("TERMINAL_DATA")) |td| {
             const td_z = try gpa.dupeSentinel(u8, td, 0);
             defer gpa.free(td_z);
-            _ = linux.chdir(td_z.ptr);
+            if (!sys.isErr(linux.chdir(td_z.ptr))) {
+                var pwd_buf: [4096]u8 = undefined;
+                if (std.process.currentPath(io, &pwd_buf)) |n| {
+                    env_map.put("PWD", pwd_buf[0..n]) catch {};
+                } else |_| {}
+            }
         }
     } else if (!(std.Io.File.stdin().isTty(io) catch false)) {
         exec.execFallbackShellInteractive(gpa, env_map);
@@ -144,9 +149,9 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
 
     while (!sys.isTerminated()) {
         const is_cont = multi_buf.items.len > 0;
+        const cwd: []const u8 = if (is_cont) "" else (if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/");
 
         const prompt_plain: []const u8 = if (is_cont) "> " else blk: {
-            const cwd = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
             const display_dir: []const u8 = if (is_ko) b2: {
                 const base = std.fs.path.basename(cwd);
                 break :b2 if (base.len > 0) base else "/";
@@ -158,10 +163,8 @@ fn runInteractive(gpa: std.mem.Allocator, io: std.Io, env_map: *exec.EnvMap, is_
             (if (is_ko) "> " else "\x1b[1;33m> \x1b[0m")
         else if (is_ko)
             prompt_plain
-        else blk: {
-            const cwd = if (std.process.currentPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
-            break :blk std.fmt.bufPrint(&prompt_styled_buf, "\x1b[1;32mzksh:\x1b[1;34m{s}\x1b[0m $ ", .{cwd}) catch prompt_plain;
-        };
+        else
+            std.fmt.bufPrint(&prompt_styled_buf, "\x1b[1;32mzksh:\x1b[1;34m{s}\x1b[0m $ ", .{cwd}) catch prompt_plain;
         const prompt_cells = utf8.displayWidth(prompt_plain);
 
         const init_slice = if (is_cont) null else pending_input;
