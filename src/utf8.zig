@@ -18,7 +18,7 @@ pub fn decodeNext(bytes: []const u8) Decoded {
 }
 
 pub fn prevBoundary(bytes: []const u8, pos: usize) usize {
-    if (pos == 0) return 0;
+    if (pos == 0 or bytes.len == 0) return 0;
     var i = @min(pos, bytes.len) - 1;
     while (i > 0 and (bytes[i] & 0xC0) == 0x80) : (i -= 1) {}
     return i;
@@ -87,6 +87,8 @@ test "utf8 display width and boundaries" {
     try std.testing.expectEqual(@as(usize, 1), nextBoundary(s, 0));
     try std.testing.expectEqual(@as(usize, 4), nextBoundary(s, 1));
     try std.testing.expectEqual(@as(usize, 1), prevBoundary(s, 4));
+    try std.testing.expectEqual(@as(usize, 0), prevBoundary("", 0));
+    try std.testing.expectEqual(@as(usize, 0), prevBoundary("", 5));
     try std.testing.expectEqual(@as(usize, 0), codepointWidth(0x3099));
     try std.testing.expectEqual(@as(usize, 0), codepointWidth(0x1F3FB));
     try std.testing.expectEqual(@as(usize, 0), codepointWidth(0xFEFF));

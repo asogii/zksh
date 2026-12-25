@@ -69,12 +69,12 @@ pub fn main(init: std.process.Init) !void {
         try args.append(gpa, a);
     }
 
-    // 1. 命令行参数模式：zksh -c <script> / zksh ls [args...]
+    // 1. 命令行参数模式：zksh -c <script> [args...] / zksh ls [args...]
     if (args.items.len > 1) {
         const sub = args.items[1];
         if (std.mem.eql(u8, sub, "-c")) {
             if (args.items.len > 2) {
-                exec.execFallbackShellScript(gpa, env_map, args.items[2]);
+                exec.execFallbackShellScript(gpa, env_map, args.items[2..]);
             }
             std.process.exit(0);
         }
@@ -88,7 +88,7 @@ pub fn main(init: std.process.Init) !void {
     if (env_map.get("SSH_ORIGINAL_COMMAND")) |orig| {
         const trimmed = std.mem.trim(u8, orig, " \t\r\n");
         if (trimmed.len > 0) {
-            exec.execFallbackShellScript(gpa, env_map, trimmed);
+            exec.execFallbackShellScript(gpa, env_map, &[_][]const u8{trimmed});
         }
     }
 

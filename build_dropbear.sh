@@ -61,8 +61,8 @@ cp "${ROOT}/dropbear/localoptions.h" .
   CC="${WORK_DIR}/zig-bin/arm-kindle-cc" \
   AR="${WORK_DIR}/zig-bin/arm-kindle-ar" \
   RANLIB="${WORK_DIR}/zig-bin/arm-kindle-ranlib" \
-  CFLAGS="-Os -Wno-undef" \
-  LDFLAGS="-static -s"
+  CFLAGS="-O2 -ffunction-sections -fdata-sections -Wno-undef" \
+  LDFLAGS="-static -s -Wl,--gc-sections"
 
 make -j"$(nproc)" PROGRAMS="dropbear"
 chmod +x dropbear

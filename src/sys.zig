@@ -93,6 +93,36 @@ pub fn readByte(fd: linux.fd_t) ?u8 {
     }
 }
 
+pub const StackZ = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+    heap: ?[:0]u8 = null,
+
+    pub fn init(gpa: std.mem.Allocator, s: []const u8) !StackZ {
+        var res: StackZ = .{ .len = s.len };
+        if (s.len < res.buf.len) {
+            @memcpy(res.buf[0..s.len], s);
+            res.buf[s.len] = 0;
+            return res;
+        }
+        res.heap = try gpa.dupeSentinel(u8, s, 0);
+        return res;
+    }
+
+    pub fn slice(self: *const StackZ) [:0]const u8 {
+        if (self.heap) |h| return h;
+        return self.buf[0..self.len :0];
+    }
+
+    pub fn ptr(self: *const StackZ) [*:0]const u8 {
+        return self.slice().ptr;
+    }
+
+    pub fn deinit(self: *StackZ, gpa: std.mem.Allocator) void {
+        if (self.heap) |h| gpa.free(h);
+    }
+};
+
 pub const StatInfo = struct {
     mode: u32,
     size: i64,
@@ -151,7 +181,7 @@ const ArmStat64 = extern struct {
     ino: u64,
 };
 
-pub fn statPathResult(path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
+pub fn statAtResult(dir_fd: linux.fd_t, path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
     const flags: u32 = if (follow_symlinks) 0 else linux.AT.SYMLINK_NOFOLLOW;
 
     if (!(builtin.cpu.arch == .arm and g_statx_enosys)) {
@@ -166,7 +196,7 @@ pub fn statPathResult(path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
         };
 
         var stx: linux.Statx = undefined;
-        const rc = linux.statx(linux.AT.FDCWD, path_z, flags, mask, &stx);
+        const rc = linux.statx(dir_fd, path_z, flags, mask, &stx);
         if (!isErr(rc)) {
             const mtime_sec: i64 = if (@hasField(@TypeOf(stx.mtime), "sec")) stx.mtime.sec else stx.mtime.tv_sec;
             return .{ .ok = .{
@@ -191,7 +221,7 @@ pub fn statPathResult(path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
         var st64: ArmStat64 = undefined;
         const rc64 = linux.syscall4(
             .fstatat64,
-            @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))),
+            @as(usize, @bitCast(@as(isize, dir_fd))),
             @intFromPtr(path_z),
             @intFromPtr(&st64),
             flags,
@@ -210,16 +240,28 @@ pub fn statPathResult(path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
     return .{ .err = .NOSYS };
 }
 
-pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
-    return switch (statPathResult(path_z, follow_symlinks)) {
+pub fn statPathResult(path_z: [*:0]const u8, follow_symlinks: bool) StatResult {
+    return statAtResult(linux.AT.FDCWD, path_z, follow_symlinks);
+}
+
+pub fn statAt(dir_fd: linux.fd_t, path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
+    return switch (statAtResult(dir_fd, path_z, follow_symlinks)) {
         .ok => |st| st,
         .err => null,
     };
 }
 
-pub fn dirExists(path_z: [*:0]const u8) bool {
-    const st = statPath(path_z, true) orelse return false;
+pub fn statPath(path_z: [*:0]const u8, follow_symlinks: bool) ?StatInfo {
+    return statAt(linux.AT.FDCWD, path_z, follow_symlinks);
+}
+
+pub fn dirExistsAt(dir_fd: linux.fd_t, path_z: [*:0]const u8) bool {
+    const st = statAt(dir_fd, path_z, true) orelse return false;
     return st.isDir();
+}
+
+pub fn dirExists(path_z: [*:0]const u8) bool {
+    return dirExistsAt(linux.AT.FDCWD, path_z);
 }
 
 pub fn readFileAlloc(gpa: std.mem.Allocator, path_z: [*:0]const u8, max_bytes: usize) ?[]u8 {
@@ -456,4 +498,18 @@ test "getErrno maps negative syscall return" {
     try std.testing.expect(isErr(enoent_rc));
     try std.testing.expectEqual(linux.E.NOENT, getErrno(enoent_rc));
     try std.testing.expectEqual(linux.E.SUCCESS, getErrno(0));
+}
+
+test "StackZ uses stack for short strings and heap for long strings" {
+    const gpa = std.testing.allocator;
+    var short = try StackZ.init(gpa, "hello");
+    defer short.deinit(gpa);
+    try std.testing.expect(short.heap == null);
+    try std.testing.expectEqualStrings("hello", short.slice());
+
+    const long_src: [600]u8 = @splat('a');
+    var long = try StackZ.init(gpa, &long_src);
+    defer long.deinit(gpa);
+    try std.testing.expect(long.heap != null);
+    try std.testing.expectEqualStrings(&long_src, long.slice());
 }

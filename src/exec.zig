@@ -113,10 +113,11 @@ pub const ShellState = struct {
                 var dir_it = dir.iterate();
                 while (dir_it.next(io) catch null) |ent| {
                     if (ent.name.len == 0 or ent.name[0] == '.') continue;
-                    const full_z = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir_path, ent.name }, 0) catch continue;
-                    defer gpa.free(full_z);
+                    if (ent.kind == .directory) continue;
+                    var name_z = sys.StackZ.init(gpa, ent.name) catch continue;
+                    defer name_z.deinit(gpa);
 
-                    if (sys.statPath(full_z.ptr, true)) |st| {
+                    if (sys.statAt(dir.handle, name_z.ptr(), true)) |st| {
                         if (st.isReg() and (st.mode & 0o111) != 0) {
                             const copy = gpa.dupe(u8, ent.name) catch continue;
                             self.cached_commands.append(gpa, copy) catch {
@@ -180,7 +181,7 @@ pub fn isValidAliasName(name: []const u8) bool {
 }
 
 fn isAliasWordDelim(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '|' or ch == '&' or ch == ';' or ch == '<' or ch == '>' or ch == '(' or ch == ')';
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == '|' or ch == '&' or ch == ';' or ch == '<' or ch == '>' or ch == '(' or ch == ')';
 }
 
 pub fn expandAliasesSlice(gpa: std.mem.Allocator, aliases: []const Alias, line: []const u8) !?[]u8 {
@@ -404,7 +405,7 @@ pub fn runInject(gpa: std.mem.Allocator, state: *ShellState, spec: InjectSpec) ?
         _ = linux.dup2(fds[1], sys.STDOUT);
         _ = linux.close(fds[1]);
 
-        execWrappedShell(gpa, cmd_to_run, envp);
+        execWrappedShell(gpa, cmd_to_run, state.last_status, envp);
         linux.exit_group(127);
     }
 
@@ -788,11 +789,6 @@ fn removeEnvKey(env_map: *EnvMap, key: []const u8) void {
 pub fn execute(gpa: std.mem.Allocator, io: std.Io, state: *ShellState, line: []const u8) !bool {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len == 0) return false;
-
-    if (std.mem.indexOfScalar(u8, line, '\n') != null) {
-        state.last_status = runPosixShell(gpa, state, line);
-        return false;
-    }
 
     const expanded = try expandAliases(gpa, state, trimmed);
     defer if (expanded) |e| gpa.free(e);
@@ -1219,7 +1215,7 @@ fn runPosixShell(gpa: std.mem.Allocator, state: *const ShellState, line: []const
 
     if (pid == 0) {
         restoreDefaultSignals();
-        execWrappedShell(gpa, line, envp);
+        execWrappedShell(gpa, line, state.last_status, envp);
         linux.exit_group(127);
     }
 
@@ -1237,19 +1233,34 @@ pub fn waitStatusToExitCode(status: i32) u8 {
 fn waitChild(pid: linux.pid_t) u8 {
     var status: i32 = 0;
     while (true) {
-        const rc = linux.waitpid(pid, &status, 0);
-        if (!sys.isErr(rc)) return waitStatusToExitCode(status);
+        const rc = linux.waitpid(pid, &status, linux.W.UNTRACED);
+        if (!sys.isErr(rc)) {
+            const w: u32 = @bitCast(status);
+            if ((w & 0xff) == 0x7f) {
+                _ = linux.kill(pid, .CONT);
+                continue;
+            }
+            return waitStatusToExitCode(status);
+        }
         if (!sys.isEintr(rc)) return 1;
     }
 }
 
-fn execWrappedShell(gpa: std.mem.Allocator, line: []const u8, envp: [:null]?[*:0]u8) void {
-    const wrapped = std.fmt.allocPrintSentinel(
-        gpa,
-        "ls() {{ \"$ZKSH_EXE\" ls \"$@\"; }}; {s}",
-        .{line},
-        0,
-    ) catch linux.exit_group(127);
+fn execWrappedShell(gpa: std.mem.Allocator, line: []const u8, last_status: u8, envp: [:null]?[*:0]u8) void {
+    const wrapped = (if (last_status == 0)
+        std.fmt.allocPrintSentinel(
+            gpa,
+            "ls() {{ \"$ZKSH_EXE\" ls \"$@\"; }}\n{s}",
+            .{line},
+            0,
+        )
+    else
+        std.fmt.allocPrintSentinel(
+            gpa,
+            "ls() {{ \"$ZKSH_EXE\" ls \"$@\"; }}\n_s() {{ return {d}; }}\n_s\n{s}",
+            .{ last_status, line },
+            0,
+        )) catch linux.exit_group(127);
 
     const argv = [_:null]?[*:0]const u8{
         FALLBACK_SHELL,
@@ -1259,15 +1270,17 @@ fn execWrappedShell(gpa: std.mem.Allocator, line: []const u8, envp: [:null]?[*:0
     _ = linux.execve(FALLBACK_SHELL, &argv, envp.ptr);
 }
 
-pub fn execFallbackShellScript(gpa: std.mem.Allocator, env_map: *const EnvMap, script: []const u8) noreturn {
+pub fn execFallbackShellScript(gpa: std.mem.Allocator, env_map: *const EnvMap, script_args: []const []const u8) noreturn {
     const envp = buildEnvp(gpa, env_map, null) catch std.process.exit(1);
-    const script_z = gpa.dupeSentinel(u8, script, 0) catch std.process.exit(1);
-    const argv = [_:null]?[*:0]const u8{
-        FALLBACK_SHELL,
-        "-c",
-        script_z.ptr,
-    };
-    _ = linux.execve(FALLBACK_SHELL, &argv, envp.ptr);
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    argv.append(gpa, FALLBACK_SHELL) catch std.process.exit(1);
+    argv.append(gpa, "-c") catch std.process.exit(1);
+    for (script_args) |arg| {
+        const arg_z = gpa.dupeSentinel(u8, arg, 0) catch std.process.exit(1);
+        argv.append(gpa, arg_z.ptr) catch std.process.exit(1);
+    }
+    const argv_z = argv.toOwnedSliceSentinel(gpa, null) catch std.process.exit(1);
+    _ = linux.execve(FALLBACK_SHELL, argv_z.ptr, envp.ptr);
     sys.writeAll(sys.STDERR, "zksh: failed to exec /bin/sh\n");
     std.process.exit(127);
 }
@@ -1307,7 +1320,7 @@ test "isValidAliasName" {
     try std.testing.expect(!isValidAliasName("a b"));
 }
 
-test "expandAliasesSlice handles chaining, cycles, pipes and bypass" {
+test "expandAliasesSlice handles chaining, cycles, pipes, newlines and bypass" {
     const gpa = std.testing.allocator;
     const aliases = [_]Alias{
         .{ .name = @constCast("ll"), .value = @constCast("ls -lh") },
@@ -1323,6 +1336,14 @@ test "expandAliasesSlice handles chaining, cycles, pipes and bypass" {
     const e2 = (try expandAliasesSlice(gpa, &aliases, "ll|head")).?;
     defer gpa.free(e2);
     try std.testing.expectEqualStrings("ls -F -lh|head", e2);
+
+    const e_cont = (try expandAliasesSlice(gpa, &aliases, "ll \\\n/mnt")).?;
+    defer gpa.free(e_cont);
+    try std.testing.expectEqualStrings("ls -F -lh \\\n/mnt", e_cont);
+
+    const e_nl = (try expandAliasesSlice(gpa, &aliases, "ll\necho ok")).?;
+    defer gpa.free(e_nl);
+    try std.testing.expectEqualStrings("ls -F -lh\necho ok", e_nl);
 
     // Backslash bypasses alias expansion
     try std.testing.expectEqual(@as(?[]u8, null), try expandAliasesSlice(gpa, &aliases, "\\ll /mnt"));
